@@ -2187,7 +2187,7 @@ void widen_alpha(Texture& t) {
 // run drew its textures, and the run's deleted textures waited for frames that weren't coming; when this took only
 // textures idle for two frames and gave up with none, the menu's load ran the console out of memory (boot 35).
 bool reclaim_images() {
-    guest_heap_frame();                                  // the guest heap's free runs go back first while memory is short
+    guest_heap_give_back();                              // the guest heap's free runs go back first while memory is short
     release_kept_raw(0);
     uint64_t freed = g_poolBytes, pending = 0;
     pool_trim(0);

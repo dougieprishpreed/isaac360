@@ -16,6 +16,7 @@
 #include <vulkan4xenon.h>
 #include <xsdk/audio.h>
 #include <xsdk/kernel.h>
+#include <xsdk/log.h>
 #include <xsdk/thread.h>
 #include <xsdk/xam.h>
 #include <malloc.h>
@@ -384,7 +385,75 @@ bool audio_out_pull(void (*mix)(int16_t* stereo, int frames)) {
     return true;
 }
 
+// ------------------------------------------------------------------------------------------------ CPU faults
+// xsdk catches no fault: a fault on the console either went back to the dashboard or froze it with the log cut short
+// (console boot 37: a freeze at an exit to the menu, nothing logged). As forever360 did (its rehost_xsdk.c, hardware-
+// verified): RtlSetVectoredExceptionHandler (xboxkrnl ordinal 0x36D), given the handler as both arguments, has the
+// kernel call it on the faulting thread with its first argument pointing to { record, context }; the record is
+// Windows' EXCEPTION_RECORD, the context holds IAR at 0x08, LR at 0x0C and r0-r31 as doublewords from 0x18. Only a
+// fault of the title's own code is taken (the kernel and XAM raise exceptions of their own and take them, and ending
+// the title inside a kernel call can stop the console): one report to the SDK's log (default.log), the log closed so
+// it reaches the drive, and back to the dashboard. The addresses are the XEX's: the build's isaac360.map names them.
+namespace {
+volatile uint32_t g_inFault = 0;
+uint32_t fault_rd32(uint32_t a) { return *(volatile const uint32_t*)(uintptr_t)a; }
+uint32_t fault_gpr(uint32_t ctx, unsigned r) { return fault_rd32(ctx + 0x18 + 8 * r + 4); }
+bool fault_code(uint32_t code) {
+    switch (code) {
+    case 0xC0000005u: case 0xC000001Du: case 0xC0000096u: case 0x80000002u: case 0x80000001u:
+    case 0xC0000094u: case 0xC0000095u: case 0xC00000FDu: case 0xC0000025u: case 0xC0000026u:
+        return true;
+    default:
+        return code >= 0xC000008Cu && code <= 0xC0000093u;   // floating point
+    }
+}
+bool title_code(uint32_t iar) { return iar < 0x80000000u || iar >= 0x82000000u; }
+
+int32_t FaultHandler(uint32_t first, uint32_t, uint32_t, uint32_t) {
+    const uint32_t rec = fault_rd32(first), ctx = fault_rd32(first + 4);
+    const uint32_t code = fault_rd32(rec), nparams = fault_rd32(rec + 16);
+    const uint32_t p0 = nparams > 0 ? fault_rd32(rec + 20) : 0, p1 = nparams > 1 ? fault_rd32(rec + 24) : 0;
+    const uint32_t iar = fault_rd32(ctx + 0x08), lr = fault_rd32(ctx + 0x0C);
+    if (!fault_code(code) || !title_code(iar)) return 0;                       // theirs: searched on
+    if (__atomic_exchange_n(&g_inFault, 1u, __ATOMIC_ACQUIRE)) return 0;       // one report
+    xsdk_log_write("fault: code %08X at %08X, lr %08X; %s %08X; hardware thread %u, frame %u", (unsigned)code,
+                   (unsigned)iar, (unsigned)lr, code == 0xC0000005u ? (p0 ? "a write to" : "a read of") : "parameter",
+                   (unsigned)(nparams > 1 ? p1 : p0), (unsigned)xsdk_thread_hardware_thread(), gl_frame_count());
+    xsdk_log_write("fault: r1 %08X r3 %08X r4 %08X r5 %08X r6 %08X r7 %08X r8 %08X r9 %08X r10 %08X r11 %08X",
+                   (unsigned)fault_gpr(ctx, 1), (unsigned)fault_gpr(ctx, 3), (unsigned)fault_gpr(ctx, 4),
+                   (unsigned)fault_gpr(ctx, 5), (unsigned)fault_gpr(ctx, 6), (unsigned)fault_gpr(ctx, 7),
+                   (unsigned)fault_gpr(ctx, 8), (unsigned)fault_gpr(ctx, 9), (unsigned)fault_gpr(ctx, 10),
+                   (unsigned)fault_gpr(ctx, 11));
+    // the back chain of the host frames (each stwu keeps the caller's frame at 0, its LR at 4 of the caller's frame)
+    uint32_t frame = fault_gpr(ctx, 1);
+    for (int i = 0; i < 10 && frame >= 0x00070000u && frame < 0x7FFF0000u && !(frame & 3); ++i) {
+        uint32_t next = fault_rd32(frame);
+        if (next <= frame || next - frame > 0x40000u || next >= 0x7FFF0000u) break;
+        xsdk_log_write("fault: frame %08X returns to %08X", (unsigned)next, (unsigned)fault_rd32(next + 4));
+        frame = next;
+    }
+    xsdk_log_write("fault: ending the title");
+    xsdk_log_close();                                    // the lines reach the drive before the title ends
+    XamLoaderTerminateTitle();
+    return 0;
+}
+
+void InstallFaultHandler() {
+    HANDLE kernel = 0;
+    void* set = 0;
+    const uint32_t err = XexGetModuleHandle("xboxkrnl.exe", &kernel);
+    if (err != 0 || XexGetProcedureAddress(kernel, 0x36D, &set) < 0 || !set) {
+        xsdk_log_write("fault: no RtlSetVectoredExceptionHandler (0x%08X): faults stay silent", (unsigned)err);
+        return;
+    }
+    typedef uint32_t (*SetHandler)(uint32_t first, uint32_t handler);
+    const uint32_t h = (uint32_t)(uintptr_t)FaultHandler;
+    ((SetHandler)set)(h, h);
+}
+}  // namespace
+
 int main() {
+    InstallFaultHandler();
     // the game runs on a thread with a large stack: translated functions keep the guest's registers in locals
     pthread_attr_t attr;
     pthread_attr_init(&attr);

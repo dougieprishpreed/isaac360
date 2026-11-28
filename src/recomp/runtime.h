@@ -43,6 +43,7 @@ static inline void* G(uint32_t a) { return g_mem + a; }
 uint32_t guest_malloc(uint32_t size);
 void guest_free(uint32_t p);
 void guest_heap_frame();                 // every 30 frames: free runs back to the console when memory is short
+void guest_heap_give_back();             // the same check now, the heap epoch left as it is (gl_vk's reclaim)
 bool guest_page_given(uint32_t a);       // on a page the heap gave back (host reads of freed memory check)
 uint32_t guest_given_bytes();
 uint32_t guest_realloc(uint32_t p, uint32_t size);

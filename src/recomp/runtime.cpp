@@ -239,11 +239,15 @@ void recomp_log_drain() {
         if (g_logIdle.wait_until(l, until) == std::cv_status::timeout) break;
 }
 
+static uint32_t stack_scan_end(X86* c, uint32_t sp, uint32_t range);   // below: a stack scan's end
+bool guest_page_given(uint32_t a);
+
 // guest call stack: return addresses on the guest stack that follow a call into translated code
 void guest_backtrace(X86* c) {
-    uint32_t sp = c->r[4];
+    uint32_t sp = c->r[4], end = stack_scan_end(c, sp, 0x4000);
     int shown = 0;
-    for (uint32_t a = sp; a < sp + 0x4000 && a + 4 <= g_mem_size && shown < 24; a += 4) {
+    for (uint32_t a = sp; a + 4 <= end && shown < 24; a += 4) {
+        if (guest_page_given(a)) break;
         uint32_t v = RD32(a);
         if (v >= kGuestImageBase + 0x1000 && v < kGuestImageBase + 0x718000) {
             recomp_log("  [esp+%04x] %08x", a - sp, v);
@@ -378,6 +382,13 @@ const uint32_t kHoldBytes = 32u << 20;
 // such a run commits its pages again first (fresh, zeroed). Nothing changes while memory is plentiful.
 const uint32_t kPage = 64u << 10, kGiveBackRun = 256u << 10, kGiveBackBelow = 48u << 20;
 std::vector<uint8_t> g_pageGiven;                            // per 64 KB page of guest memory: given back
+// Freed memory goes back only once it has been free a while: per 64 KB page, the heap epoch (one each 30 frames,
+// guest_heap_frame) of the last free that touched it, and pages freed this epoch or the one before stay committed.
+// The game may read what it just freed, which Windows' heap keeps readable; a page given back faults on the console,
+// and a fault there freezes it (console boot 37: a freeze at an exit to the menu, whose long load frees and gives
+// back much while its frame, and so the epoch, stands still).
+std::vector<uint32_t> g_pageFreedEpoch;
+uint32_t g_heapEpoch = 2;
 uint32_t g_givenBytes = 0;
 
 // the pages [first, last) given back again, committed (the heap lock held). False when the console has no memory for
@@ -419,8 +430,13 @@ void give_back_runs() {
                 ++p;
                 continue;
             }
+            if (p < g_pageFreedEpoch.size() && g_pageFreedEpoch[p] + 2 > g_heapEpoch) {
+                ++p;
+                continue;
+            }
             uint32_t q = p;
-            while (q < b && !g_pageGiven[q]) g_pageGiven[q++] = 1;
+            while (q < b && !g_pageGiven[q] && !(q < g_pageFreedEpoch.size() && g_pageFreedEpoch[q] + 2 > g_heapEpoch))
+                g_pageGiven[q++] = 1;
             if (g_cfg.decommitMemory(g_mem, p * kPage, (q - p) * kPage)) {
                 gave += (q - p) * kPage;
             } else {
@@ -486,6 +502,11 @@ static void release_block(uint32_t block, uint32_t need) {
         return;
     }
     uint32_t total = need + (g_heapCheck ? 32 : 16);
+    if (!g_pageGiven.empty()) {
+        if (g_pageFreedEpoch.empty()) g_pageFreedEpoch.assign(g_pageGiven.size(), 0);
+        for (uint32_t p = block / kPage, last = (block + total - 1) / kPage; p <= last && p < g_pageFreedEpoch.size(); ++p)
+            g_pageFreedEpoch[p] = g_heapEpoch;
+    }
     std::map<uint32_t, uint32_t>::iterator next = g_freeBig.lower_bound(block);
     if (next != g_freeBig.end() && next->first == block + total) {
         total += next->second;
@@ -609,6 +630,12 @@ uint32_t guest_heap_used() { return g_used; }
 
 // every 30 frames (shims_gl.cpp): the free-memory check of maybe_give_back
 void guest_heap_frame() {
+    std::lock_guard<std::mutex> g(g_heapLock);
+    ++g_heapEpoch;
+    maybe_give_back();
+}
+
+void guest_heap_give_back() {
     std::lock_guard<std::mutex> g(g_heapLock);
     maybe_give_back();
 }
@@ -1062,9 +1089,10 @@ void recomp_sample_threads(void (*line)(const char*)) {
         if (!c) continue;
         char buf[512];
         int n = snprintf(buf, sizeof(buf), "  %s: in %s; stack", g_sampleName[i], g_sampleThunk[i][0] ? g_sampleThunk[i] : "game code");
-        uint32_t sp = c->r[4];
+        uint32_t sp = c->r[4], end = stack_scan_end(c, sp, 0x2000);
         int shown = 0;
-        for (uint32_t a = sp; a < sp + 0x2000 && a + 4 <= g_mem_size && shown < 12 && n < (int)sizeof(buf) - 12; a += 4) {
+        for (uint32_t a = sp; a + 4 <= end && shown < 12 && n < (int)sizeof(buf) - 12; a += 4) {
+            if (guest_page_given(a)) break;
             uint32_t v = RD32(a);
             if (guest_code(v)) {
                 n += snprintf(buf + n, sizeof(buf) - n, " %08x", v);
@@ -1101,10 +1129,25 @@ static bool g_profileSlow = false;
 // room lines), with the main thread's inclusive shares, instead of each 600 frames
 static bool g_profileRoom = false;
 
+// Where a host scan of a guest thread's stack from sp stops: the stack's top (its TIB's stack base) or sp + range,
+// whichever comes first. The stacks are guest heap blocks, and past a stack's top lies other heap memory, which may be
+// pages given back to the console: a read there faults, and on the console that froze it with nothing logged (boot 37:
+// the watchdog's 8 KB scan of a shallow thread stack, once an exit to the menu's load passed 5 s). The scans also stop
+// at any page given back.
+static uint32_t stack_scan_end(X86* c, uint32_t sp, uint32_t range) {
+    uint32_t end = sp + range < sp ? 0xFFFFFFFCu : sp + range;
+    if (c->fs_base && c->fs_base + 8 <= g_mem_size) {
+        uint32_t top = RD32(c->fs_base + 4);
+        if (top > sp && top < end) end = top;
+    }
+    return end < g_mem_size ? end : (uint32_t)g_mem_size;
+}
+
 int recomp_guest_returns(X86* c, uint32_t* out, int n) {
     int found = 0;
-    uint32_t sp = c->r[4];
-    for (uint32_t a = sp; a < sp + 0x800 && a + 4 <= g_mem_size && found < n; a += 4) {
+    uint32_t sp = c->r[4], end = stack_scan_end(c, sp, 0x800);
+    for (uint32_t a = sp; a + 4 <= end && found < n; a += 4) {
+        if (guest_page_given(a)) break;
         uint32_t v = RD32(a);
         if (guest_code(v)) out[found++] = v;
     }
@@ -1112,8 +1155,9 @@ int recomp_guest_returns(X86* c, uint32_t* out, int n) {
 }
 
 static uint32_t innermost_return(X86* c) {
-    uint32_t sp = c->r[4];
-    for (uint32_t a = sp; a < sp + 0x400 && a + 4 <= g_mem_size; a += 4) {
+    uint32_t sp = c->r[4], end = stack_scan_end(c, sp, 0x400);
+    for (uint32_t a = sp; a + 4 <= end; a += 4) {
+        if (guest_page_given(a)) break;
         uint32_t v = RD32(a);
         if (guest_code(v)) return v;
     }
@@ -1127,9 +1171,9 @@ static int frame_returns(X86* c, uint32_t* out, int n) {
     int found = 0;
     uint32_t first = innermost_return(c);
     if (first) out[found++] = first;
-    uint32_t esp = c->r[4], ebp = c->r[5];
+    uint32_t esp = c->r[4], ebp = c->r[5], end = stack_scan_end(c, esp, 1u << 20);
     for (int depth = 0; found < n && depth < 64; ++depth) {
-        if (ebp < esp || ebp - esp > (1u << 20) || ebp + 8 > g_mem_size) break;
+        if (ebp < esp || ebp + 8 > end || guest_page_given(ebp)) break;
         uint32_t ret = RD32(ebp + 4), next = RD32(ebp);
         if (guest_code(ret) && ret != first) out[found++] = ret;
         if (next <= ebp) break;
