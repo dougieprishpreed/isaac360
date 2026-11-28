@@ -554,7 +554,9 @@ static uint32_t take_block(uint32_t need, uint32_t& total) {
     for (std::map<uint32_t, uint32_t>::iterator it = g_freeBig.begin(); it != g_freeBig.end(); ++it, ++g_heapStats.scanned)
         if (it->second >= total) {
             uint32_t block = it->first, rest = it->second - total;
-            if (!recommit(block, rest >= 4096 ? total : total + rest)) return 0;   // the run stays free
+            // a run whose given-back pages can't be committed again stays free and the next one is tried (console
+            // boot 35: the first fit failed and the allocation with it, though other runs needed no commit)
+            if (!recommit(block, rest >= 4096 ? total : total + rest)) continue;
             g_freeBig.erase(it);
             if (rest >= 4096) g_freeBig[block + total] = rest;
             else total += rest;
@@ -1831,7 +1833,11 @@ void recomp_longjmp(X86* c, uint32_t buf, uint32_t value) {
     while (i >= 0 && th->jmps[i].buf != buf) --i;
     if (i < 0) recomp_fatal(c, "longjmp from %08x to a buffer no live setjmp filled (%08x)", from, buf);
     X86Jmp* j = &th->jmps[i];
-    if (j->esp <= c->r[4]) recomp_fatal(c, "longjmp from %08x into a function that returned (setjmp at %08x)", from, j->site);
+    // a longjmp from deeper than the setjmp (its esp below the one setjmp recorded), or from the setjmp's own function
+    // with fewer words pushed: still under that function's frame pointer (console boot 35: the image loader F_a64a50
+    // longjmps to its own setjmp when an allocation fails, two arguments pushed against setjmp's five)
+    bool live = c->r[4] < j->esp || (c->r[4] < j->ebp && j->ebp - c->r[4] < (1u << 20));
+    if (!live) recomp_fatal(c, "longjmp from %08x into a function that returned (setjmp at %08x)", from, j->site);
     if (j->hostCalls != th->hostCalls)
         recomp_fatal(c, "longjmp from %08x to %08x past a host function (host call depth %u -> %u)", from, j->site,
                      th->hostCalls, j->hostCalls);

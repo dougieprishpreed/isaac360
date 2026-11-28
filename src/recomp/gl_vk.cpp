@@ -2181,26 +2181,36 @@ void widen_alpha(Texture& t) {
 // pixels stay packed; a later draw makes the image again), the GPU finishes what is recorded, and their memory goes
 // at once rather than when the frame retires. True if any went. A target without an image would draw nothing and
 // read as the 1x1 white placeholder (the white playfield of console boot 10).
+// Every texture not drawn in the frame being recorded gives its image back (its pixels stay packed: a later draw makes
+// it again; what the frames before drew is waited for), and so do the images already retired and waiting for their
+// frame: the textures the game deleted. Exiting a run to the menu loads the menu inside one long frame right after the
+// run drew its textures, and the run's deleted textures waited for frames that weren't coming; when this took only
+// textures idle for two frames and gave up with none, the menu's load ran the console out of memory (boot 35).
 bool reclaim_images() {
     guest_heap_frame();                                  // the guest heap's free runs go back first while memory is short
     release_kept_raw(0);
-    uint64_t freed = g_poolBytes;
+    uint64_t freed = g_poolBytes, pending = 0;
     pool_trim(0);
+    for (int i = 0; i < FRAMES; ++i)
+        for (size_t k = 0; k < g_frames[i].garbage.size(); ++k)
+            pending += g_frames[i].garbage[k].image.bytes + g_frames[i].garbage[k].buffer.bytes;
     for (std::map<uint32_t, Texture>::iterator it = g_textures.begin(); it != g_textures.end(); ++it) {
         Texture& t = it->second;
-        if (!t.img.image || !has_pixels(t) || t.target || t.drawFrame + 1 >= gl_frame_count() ||
-            &t.img == g_makingImage)
+        if (!t.img.image || !has_pixels(t) || t.target || t.drawFrame >= gl_frame_count() || &t.img == g_makingImage)
             continue;
         if (g_inPass && t.img.view == g_passKey.color) end_pass();
         freed += t.img.bytes;
         retire_image(t.img);
     }
-    if (!freed) return false;
+    if (!freed && !pending) return false;
     g_lastSet = VK_NULL_HANDLE;                           // a new image may reuse a freed view's handle
     if (g_recording) flush_wait();
     else vkQueueWaitIdle(g_queue);
     for (int i = 0; i < FRAMES; ++i) free_garbage(g_frames[i]);
-    log_once("out of memory for images: idle textures give theirs back (%u MB)", (unsigned)(freed >> 20));
+    static int logged = 0;
+    if (logged++ < 16)
+        recomp_log("gl_vk: out of memory for images: textures not drawn this frame give theirs back (%u MB), and the "
+                   "retired ones waiting for their frame (%u MB)", (unsigned)(freed >> 20), (unsigned)(pending >> 20));
     return true;
 }
 

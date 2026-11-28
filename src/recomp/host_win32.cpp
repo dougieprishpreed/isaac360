@@ -68,13 +68,29 @@ uint32_t gl_frame_count();                          // shims_gl.cpp
 // so the guest heap gives its free runs back at every big allocation (runtime.cpp's give_back_runs): a read of a
 // page given back faults here (host_fault) where the console would freeze
 static uint8_t* reserve_memory(uint32_t size) { return (uint8_t*)VirtualAlloc(0, size, MEM_RESERVE, PAGE_READWRITE); }
+// ISAAC360_MEMORY_LIMIT_MB=N (with ISAAC360_GIVE_BACK=1, a test of the console's limits): a guest commit is refused
+// while the guest memory committed and the GL layer's images would pass N MB together, as the console's physical
+// memory, which both draw on, runs out (console boot 35: the menu's load after a run)
+uint64_t gl_vk_image_bytes();                       // gl_vk.cpp
+static uint64_t g_committedGuest = 0;
 static bool commit_memory(uint8_t* base, uint32_t offset, uint32_t size) {
+    static const uint64_t limit = (uint64_t)(getenv("ISAAC360_MEMORY_LIMIT_MB") ? atoi(getenv("ISAAC360_MEMORY_LIMIT_MB")) : 0) << 20;
+    if (limit && g_committedGuest + gl_vk_image_bytes() + size > limit) {
+        static int logged = 0;
+        if (logged++ < 20)
+            recomp_log("pc memory limit: a commit of %u KB refused (guest %u MB, images %u MB)", size >> 10,
+                       (unsigned)(g_committedGuest >> 20), (unsigned)(gl_vk_image_bytes() >> 20));
+        return false;
+    }
     if (!VirtualAlloc(base + offset, size, MEM_COMMIT, PAGE_READWRITE)) return false;
     memset(base + offset, 0, size);
+    g_committedGuest += size;
     return true;
 }
 static bool decommit_memory(uint8_t* base, uint32_t offset, uint32_t size) {
-    return VirtualFree(base + offset, size, MEM_DECOMMIT) != 0;
+    if (!VirtualFree(base + offset, size, MEM_DECOMMIT)) return false;
+    g_committedGuest -= size < g_committedGuest ? size : g_committedGuest;
+    return true;
 }
 static uint32_t short_of_memory() { return 16u << 20; }
 

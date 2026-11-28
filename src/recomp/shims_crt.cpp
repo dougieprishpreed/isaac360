@@ -397,6 +397,22 @@ uint32_t traced_alloc(X86* c, uint32_t p, uint32_t size) {
 }
 void s_malloc(X86* c) {
     main_chores(c);
+    // ISAAC360_FAIL_IMAGE_LOAD=N (a test): the Nth pixel buffer the game's image loader asks for (F_a64a50's call at
+    // 0xa64dd3, whose failure it answers with a longjmp to its own setjmp: console boot 35) is refused
+    static int failLoad = getenv("ISAAC360_FAIL_IMAGE_LOAD") ? atoi(getenv("ISAAC360_FAIL_IMAGE_LOAD")) : 0;
+    if (failLoad > 0) {
+        uint32_t r[6];
+        int n = recomp_guest_returns(c, r, 6);
+        for (int i = 0; i < n; ++i)
+            if (r[i] == 0xa64dd8) {
+                if (--failLoad == 0) {
+                    recomp_log("test: the image loader's allocation of %u bytes refused", ARG(c, 0));
+                    RET_CDECL(c, 0);
+                    return;
+                }
+                break;
+            }
+    }
     big_alloc_log(c, ARG(c, 0));
     RET_CDECL(c, traced_alloc(c, guest_malloc(ARG(c, 0)), ARG(c, 0)));
 }
