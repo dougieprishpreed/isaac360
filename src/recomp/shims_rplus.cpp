@@ -663,3 +663,65 @@ void shims_rplus_register() {
     }
     shim_register(defs.data(), (int)defs.size());
 }
+
+// The engine's sprite colours (translate.py HOST). KColor's constructor from a packed 0xAARRGGBB word (F_a0f550,
+// this ecx, the word on the stack, ret 4) stores r, g, b and a as v / 255.0f and a zero word after them; translated
+// it ran each byte through a 128-bit register and a double, ~700 ns a call on the console, and the menu makes 6,857 a
+// frame (console boot 33: 15% of its frame). The table holds each byte's quotient as divss rounds it (v / 255 is a
+// repeating 8-bit pattern in binary, so no rounding of it ties). The registers are left as the code leaves them: eax
+// this, edx the alpha byte, xmm0 the alpha float in lane 0, xmm1 255.0f in lane 0, their other lanes zero.
+namespace {
+struct ByteFloats {
+    uint32_t bits[256];
+    ByteFloats() {
+        for (int v = 0; v < 256; ++v) {
+            volatile float q = (float)v / 255.0f;
+            float f = q;
+            memcpy(&bits[v], &f, 4);
+        }
+    }
+};
+const ByteFloats g_byteFloats;
+// ISAAC360_SPRITE_HOOKS=0: the game's translated code runs instead (to compare the two)
+const bool g_spriteHooks = !getenv("ISAAC360_SPRITE_HOOKS") || atoi(getenv("ISAAC360_SPRITE_HOOKS")) != 0;
+
+void kcolor_registers(X86* c, uint32_t alpha) {
+    X86Xmm x;
+    memset(&x, 0, sizeof(x));
+    x.u[X32(0)] = g_byteFloats.bits[alpha];
+    c->x[0] = x;
+    x.u[X32(0)] = 0x437f0000u;                           // 255.0f
+    c->x[1] = x;
+}
+}  // namespace
+
+extern "C" int hle_kcolor_argb(X86* c) {
+    if (!g_spriteHooks) return 0;
+    uint32_t self = c->r[1], esp = c->r[4], argb = RD32(esp + 4);
+    WR32(self + 0x10, 0);
+    WR32(self, g_byteFloats.bits[(argb >> 16) & 0xff]);
+    WR32(self + 4, g_byteFloats.bits[(argb >> 8) & 0xff]);
+    WR32(self + 8, g_byteFloats.bits[argb & 0xff]);
+    WR32(self + 12, g_byteFloats.bits[argb >> 24]);
+    kcolor_registers(c, argb >> 24);
+    c->r[0] = self;
+    c->r[2] = argb >> 24;
+    c->r[4] = esp + 8;
+    return 1;
+}
+
+// The sprite colour set's copy constructor (F_a10fa0, this ecx, the source on the stack, ret 4): it builds its four
+// colours white (four F_a0f550 calls) and its other fields, then copies the source's 0x70 bytes over all of them
+// (rep movsd), 1,557 a frame in the menu: the copy alone. An overlapping source (never seen) runs the game's code.
+extern "C" int hle_sprite_colors_copy(X86* c) {
+    if (!g_spriteHooks) return 0;
+    uint32_t self = c->r[1], esp = c->r[4], src = RD32(esp + 4);
+    if (src < self + 0x70 && self < src + 0x70) return 0;
+    for (uint32_t i = 0; i < 0x70; i += 4) WR32(self + i, RD32(src + i));
+    kcolor_registers(c, 0xff);
+    c->r[0] = self;
+    c->r[1] = 0;                                         // rep movsd's count
+    c->r[2] = 0xff;
+    c->r[4] = esp + 8;
+    return 1;
+}

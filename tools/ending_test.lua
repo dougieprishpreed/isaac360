@@ -5,7 +5,7 @@
 -- those when it is staged too). Appended to an overlay copy of the game's resources/scripts/main.lua in save/overlay,
 -- which the port reads before the game's own; staging without --ending-test removes it.
 local isaac360EndingTest = RegisterMod("isaac360 ending test", 1)
-local ending = {on = false, updates = -1, label = "", killing = 0}
+local ending = {on = false, updates = -1, label = "", killing = 0, killed = false}
 
 local function say(s)
     ending.label = s
@@ -15,7 +15,7 @@ end
 isaac360EndingTest:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, function(_, continued)
     ending.on = Game().Difficulty == Difficulty.DIFFICULTY_HARD
     if not ending.on or continued then return end
-    ending.updates = 0
+    ending.updates, ending.killing, ending.killed = 0, 0, false
     say("going to Mom's Heart (Womb II)")
 end)
 
@@ -40,9 +40,18 @@ isaac360EndingTest:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
     end
     if ending.killing > 0 then
         ending.killing = ending.killing - 1
+        local alive = false
         for _, e in ipairs(Isaac.GetRoomEntities()) do
-            if e:IsActiveEnemy(false) and e:IsVulnerableEnemy() then e:Kill() end
+            if e:IsActiveEnemy(false) and e:IsVulnerableEnemy() then
+                if e:IsBoss() then ending.killed = true end
+                e:Kill()
+                alive = true
+            end
         end
+        -- once the heart is dead and nothing is left the scans stop: each makes a table of every entity, the death's
+        -- gibs among them, and the console's gib frames carried that on top of the game's own work (boot 33). The
+        -- heart is out of reach in the ceiling at times, while the enemies it calls are killed.
+        if ending.killed and not alive then ending.killing = 0 end
         if ending.killing == 0 then
             say("open the big chest for the ending")
         end

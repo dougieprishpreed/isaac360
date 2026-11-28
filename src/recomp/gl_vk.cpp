@@ -870,6 +870,29 @@ const VkDeviceSize kUploadAlign = 4096;
 // An alpha image's (one byte a texel) is never drawn (only 8_8_8_8 targets are), so vulkan4xenon tiles it on the CPU,
 // which reads a cached buffer at the cache's speed and the ring's write-combined memory at ~40 MB/s: it gets a cached
 // buffer of its own.
+//
+// The ring is cached memory too, which the GPU never reads, so vulkan4xenon tiled every upload on the CPU at submit,
+// the 4 KB alignment above notwithstanding. A part of an image updated each frame paid for it each frame: the ending
+// video's 960x544 frames (glTexSubImage2D), a 125 ms present each (console boots 26 and 33). Such an update, 256 KB or
+// more, that vulkan4xenon can draw on the GPU (drawn_upload_fits) gets a write-combined buffer of its own, where the
+// CPU only writes (memcpy) and the GPU reads the rows as a texture. ISAAC360_DRAWN_UPLOADS=0: the ring as before.
+const VkDeviceSize kDrawnUploadMin = 256 << 10;
+
+// vulkan4xenon's drawn_upload (command_buffer.c): level 0 of an 8_8_8_8 image over 16x16 whose target fits eDRAM
+// (2048 tiles of 80x16), the rectangle on the resolve grid (8 texels, or reaching the image's edge) and its rows as
+// long as a linear texture's pitch (32 texels, then 256 bytes: 64 texels here)
+bool drawn_upload_fits(const Image& im, int x, int y, int w, int h) {
+    struct Grid {
+        static bool on(int first, int size, int edge) {
+            int end = first + size;
+            return first >= 0 && size > 0 && end <= edge && first % 8 == 0 && (end % 8 == 0 || end == edge);
+        }
+    };
+    uint32_t tiles = (uint32_t)((im.w + 79) / 80) * (uint32_t)((im.h + 15) / 16);
+    return !im.alpha && im.w > 16 && im.h > 16 && tiles <= 2048 && w % 64 == 0 && Grid::on(x, w, im.w) &&
+           Grid::on(y, h, im.h);
+}
+
 void upload_rgba(Image& im, int x, int y, int w, int h, const uint8_t* rgba, bool fresh, int texelBytes = 4) {
     begin_recording();
     end_pass();
@@ -881,7 +904,24 @@ void upload_rgba(Image& im, int x, int y, int w, int h, const uint8_t* rgba, boo
     Buffer big;
     memset(&big, 0, sizeof(big));
     bool banded = false;
-    if (off + bytes > f.upload.size || texelBytes != 4) {
+    static const bool drawnOn = !getenv("ISAAC360_DRAWN_UPLOADS") || atoi(getenv("ISAAC360_DRAWN_UPLOADS")) != 0;
+    if (drawnOn && !fresh && texelBytes == 4 && bytes >= kDrawnUploadMin && drawn_upload_fits(im, x, y, w, h)) {
+        const Image* outer = g_makingImage;
+        g_makingImage = &im;
+        bool own = make_buffer(big, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0);
+        g_makingImage = outer;
+        if (own) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                recomp_log("gl_vk: %dx%d updates of a %dx%d image from write-combined memory (drawn on the GPU)", w, h,
+                           im.w, im.h);
+            }
+            src = &big;
+            off = 0;
+        }
+    }
+    if (src != &big && (off + bytes > f.upload.size || texelBytes != 4)) {
         if (bytes > f.upload.size / 2 || texelBytes != 4) {
             static const bool bands = getenv("ISAAC360_UPLOAD_BANDS") != 0;    // the fallback, to check it on the PC
             // the buffer's own allocation may reclaim idle textures: not the image this upload fills (a texture's

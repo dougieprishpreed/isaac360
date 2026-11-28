@@ -120,6 +120,9 @@ HOST = {
     0xa85710: 'hle_tinfl',
     0xa69510: 'hle_archive_read',
     0x75d1d0: 'hle_trace_costume',
+    # Repentance+ only (shims_rplus.cpp): the sprite colours a menu frame builds ~6,900 times
+    0xa0f550: 'hle_kcolor_argb',              # KColor from a 0xAARRGGBB word (this ecx, the word; ret 4)
+    0xa10fa0: 'hle_sprite_colors_copy',       # the sprite colour set's copy constructor (this ecx, source; ret 4)
 }
 
 M = ix.Mnemonic
