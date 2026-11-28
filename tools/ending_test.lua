@@ -1,6 +1,7 @@
--- isaac360 ending test (tools/stage_console.py --ending-test): a new run on HARD goes to Depths II, into Mom's room,
--- and Mom dies a few seconds later; open the big chest she leaves for the ending (its video, the credits) and the
--- way back to the menu. The player takes no damage in such a run. Normal runs are left alone (the effects test takes
+-- isaac360 ending test (tools/stage_console.py --ending-test): a new run on HARD goes to Womb II, into Mom's Heart's
+-- room, and the heart dies a few seconds later; open the big chest it leaves for the ending (its video, the credits)
+-- and the way back to the menu. (Mom, on Depths II, is not the last fight: her first win shows another cutscene and
+-- opens the way to the heart.) The player takes no damage in such a run. Normal runs are left alone (the effects test takes
 -- those when it is staged too). Appended to an overlay copy of the game's resources/scripts/main.lua in save/overlay,
 -- which the port reads before the game's own; staging without --ending-test removes it.
 local isaac360EndingTest = RegisterMod("isaac360 ending test", 1)
@@ -15,7 +16,7 @@ isaac360EndingTest:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, function(_, co
     ending.on = Game().Difficulty == Difficulty.DIFFICULTY_HARD
     if not ending.on or continued then return end
     ending.updates = 0
-    say("going to Mom (Depths II)")
+    say("going to Mom's Heart (Womb II)")
 end)
 
 isaac360EndingTest:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
@@ -23,13 +24,13 @@ isaac360EndingTest:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
     ending.updates = ending.updates + 1
     local u = ending.updates
     if u == 60 then
-        Isaac.ExecuteCommand("stage 6")
+        Isaac.ExecuteCommand("stage 8")
     elseif u == 150 then
         local rooms = Game():GetLevel():GetRooms()
         for i = 0, rooms.Size - 1 do
             local d = rooms:Get(i)
             if d and d.Data and d.Data.Type == RoomType.ROOM_BOSS then
-                say("Mom's room: she dies in a few seconds")
+                say("Mom's Heart's room: it dies in a few seconds")
                 Game():ChangeRoom(d.SafeGridIndex)
                 break
             end

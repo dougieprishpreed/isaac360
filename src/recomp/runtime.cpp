@@ -28,6 +28,9 @@
 #endif
 
 uint8_t* g_mem = 0;
+// Asked when guest memory can't be committed (out of the heap lock, then the allocation is tried once more): the GL
+// layer gives back idle textures' images (gl_vk.cpp, on its own thread only). True if it freed any.
+bool (*g_memoryPressureHook)() = 0;
 extern "C" const X86FuncEntry x86_functions_lua[];
 extern "C" const uint32_t x86_function_count_lua;
 extern "C" const X86FuncEntry x86_functions_msvcp[];
@@ -377,26 +380,32 @@ const uint32_t kPage = 64u << 10, kGiveBackRun = 256u << 10, kGiveBackBelow = 48
 std::vector<uint8_t> g_pageGiven;                            // per 64 KB page of guest memory: given back
 uint32_t g_givenBytes = 0;
 
-// the pages [first, last) given back again, committed (the heap lock held)
-void take_back_pages(uint32_t first, uint32_t last) {
+// the pages [first, last) given back again, committed (the heap lock held). False when the console has no memory for
+// them: those pages stay given back (uncommitted), and the block that wanted them isn't used. It went on before as if
+// committed, and the game's first write to such a page faulted.
+bool take_back_pages(uint32_t first, uint32_t last) {
     for (uint32_t p = first; p < last;) {
         if (!g_pageGiven[p]) {
             ++p;
             continue;
         }
         uint32_t q = p;
-        while (q < last && g_pageGiven[q]) g_pageGiven[q++] = 0;
-        if (!g_cfg.commitMemory(g_mem, p * kPage, (q - p) * kPage))
+        while (q < last && g_pageGiven[q]) ++q;
+        if (!g_cfg.commitMemory(g_mem, p * kPage, (q - p) * kPage)) {
             recomp_log("guest memory: committing %u KB again at %08x failed", (q - p) * (kPage >> 10), p * kPage);
+            return false;
+        }
+        for (uint32_t i = p; i < q; ++i) g_pageGiven[i] = 0;
         g_givenBytes -= (q - p) * kPage;
         p = q;
     }
+    return true;
 }
 
-// before a block [block, block + total) taken from a free run is used (the heap lock held)
-void recommit(uint32_t block, uint32_t total) {
-    if (!g_givenBytes) return;
-    take_back_pages(block / kPage, (block + total + kPage - 1) / kPage);
+// before a block [block, block + total) taken from a free run is used (the heap lock held); false: not usable
+bool recommit(uint32_t block, uint32_t total) {
+    if (!g_givenBytes) return true;
+    return take_back_pages(block / kPage, (block + total + kPage - 1) / kPage);
 }
 
 // each free run's whole pages, for runs of kGiveBackRun or more (the heap lock held)
@@ -545,10 +554,10 @@ static uint32_t take_block(uint32_t need, uint32_t& total) {
     for (std::map<uint32_t, uint32_t>::iterator it = g_freeBig.begin(); it != g_freeBig.end(); ++it, ++g_heapStats.scanned)
         if (it->second >= total) {
             uint32_t block = it->first, rest = it->second - total;
+            if (!recommit(block, rest >= 4096 ? total : total + rest)) return 0;   // the run stays free
             g_freeBig.erase(it);
             if (rest >= 4096) g_freeBig[block + total] = rest;
             else total += rest;
-            recommit(block, total);
             return block;
         }
     return carve(total);
@@ -558,13 +567,22 @@ uint32_t guest_malloc(uint32_t size) {
     if (size == 0) size = 1;
     uint32_t need = (size + 15) & ~15u;
     guest_heap_checking();
-    std::lock_guard<std::mutex> g(g_heapLock);
+    std::unique_lock<std::mutex> g(g_heapLock);
     ++g_heapStats.allocs;
     uint32_t total = need + (g_heapCheck ? 32 : 16);
     uint32_t block = take_block(need, total);
     if (!block && g_heapCheck && !g_held.empty()) {
         release_held(0);                             // held blocks go back before the heap counts as full
         block = take_block(need, total);
+    }
+    if (!block && g_memoryPressureHook) {            // the console's memory short: the GL layer's idle images go first
+        g.unlock();
+        bool freed = g_memoryPressureHook();
+        g.lock();
+        if (freed) {
+            total = need + (g_heapCheck ? 32 : 16);
+            block = take_block(need, total);
+        }
     }
     if (!block) {
         recomp_log("guest heap exhausted: %u bytes requested, %u in use", size, g_used);
@@ -675,19 +693,29 @@ void vm_raise_heap_end() {
     g_heapEnd = g_vmRegions.empty() ? g_mem_size : g_vmRegions.begin()->first;
 }
 
-void vm_commit_pages(uint32_t first, uint32_t last) {
+// False when the console has no memory for them: those pages stay uncommitted and VirtualAlloc fails. Before, a
+// failed commit was taken for the PC's case (no commits: the pages cleared), so the clear wrote to uncommitted
+// pages and the console stopped (boot 32, the menu's load after a run).
+bool vm_commit_pages(uint32_t first, uint32_t last) {
     for (uint32_t p = first; p < last;) {
         if (g_vmCommitted[p]) {
             ++p;
             continue;
         }
         uint32_t q = p;
-        while (q < last && !g_vmCommitted[q]) g_vmCommitted[q++] = 1;
-        if (!g_cfg.commitMemory || !g_cfg.commitMemory(g_mem, p * kPage, (q - p) * kPage))
+        while (q < last && !g_vmCommitted[q]) ++q;
+        if (!g_cfg.commitMemory) {
             memset(g_mem + p * kPage, 0, (size_t)(q - p) * kPage);
+        } else if (!g_cfg.commitMemory(g_mem, p * kPage, (q - p) * kPage)) {
+            recomp_log("guest memory: committing %u KB for VirtualAlloc at %08x failed", (q - p) * (kPage >> 10),
+                       p * kPage);
+            return false;
+        }
+        for (uint32_t i = p; i < q; ++i) g_vmCommitted[i] = 1;
         g_vmCommittedBytes += (q - p) * kPage;
         p = q;
     }
+    return true;
 }
 
 void vm_decommit(uint32_t a, uint32_t size) {
@@ -761,11 +789,16 @@ uint32_t guest_vm_reserve(uint32_t want, uint32_t size) {
 }
 
 bool guest_vm_commit(uint32_t a, uint32_t size) {
-    std::lock_guard<std::mutex> g(g_heapLock);
-    std::map<uint32_t, uint32_t>::iterator r = vm_region_of(a);
-    if (r == g_vmRegions.end() || a + size > r->first + r->second) return false;
-    vm_commit_pages(a / kPage, (a + size + kPage - 1) / kPage);
-    return true;
+    for (int attempt = 0;; ++attempt) {
+        {
+            std::lock_guard<std::mutex> g(g_heapLock);
+            std::map<uint32_t, uint32_t>::iterator r = vm_region_of(a);
+            if (r == g_vmRegions.end() || a + size > r->first + r->second) return false;
+            if (vm_commit_pages(a / kPage, (a + size + kPage - 1) / kPage)) return true;
+        }
+        // the console's memory short: the GL layer's idle images go, then once more
+        if (attempt || !g_memoryPressureHook || !g_memoryPressureHook()) return false;
+    }
 }
 
 bool guest_vm_decommit(uint32_t a, uint32_t size) {

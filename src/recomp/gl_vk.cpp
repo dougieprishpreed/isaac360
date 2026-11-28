@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <thread>
 #include <vector>
 
 #include "gl_shaders.inc"
@@ -537,6 +538,19 @@ void free_buffer(Buffer& b) {
 // load after "exit game", vulkan4xenon "not supported: image views other than the whole of an image", then a freeze).
 const Image* g_makingImage = 0;
 
+// runtime.cpp's g_memoryPressureHook: when guest memory can't be committed on the GL thread, idle textures give their
+// images back first (another thread's allocation fails as before: the GL state is this thread's alone)
+std::thread::id g_glThread;
+bool gl_vk_memory_pressure() {
+    static bool busy = false;
+    if (busy || !g_dev || std::this_thread::get_id() != g_glThread) return false;
+    busy = true;
+    bool freed = reclaim_images();
+    busy = false;
+    if (freed) log_once("gl_vk: guest memory short: idle textures gave their images back");
+    return freed;
+}
+
 bool make_image(Image& im, int w, int h, VkFormat format, bool depth) {
     memset(&im, 0, sizeof(im));
     VkImageCreateInfo ii;
@@ -576,9 +590,10 @@ bool make_image(Image& im, int w, int h, VkFormat format, bool depth) {
     bool forcedFail = failEvery > 0 && ++allocs % failEvery == 0;
     bool got = type >= 0 && !forcedFail && vkAllocateMemory(g_dev, &ai, 0, &im.mem) == VK_SUCCESS;
     if (!got && type >= 0) {
+        const Image* outer = g_makingImage;
         g_makingImage = &im;
         bool freed = reclaim_images();
-        g_makingImage = 0;
+        g_makingImage = outer;
         if (freed) got = vkAllocateMemory(g_dev, &ai, 0, &im.mem) == VK_SUCCESS;
     }
     if (!got) {
@@ -865,7 +880,14 @@ void upload_rgba(Image& im, int x, int y, int w, int h, const uint8_t* rgba, boo
     if (off + bytes > f.upload.size || texelBytes != 4) {
         if (bytes > f.upload.size / 2 || texelBytes != 4) {
             static const bool bands = getenv("ISAAC360_UPLOAD_BANDS") != 0;    // the fallback, to check it on the PC
-            if (!bands && make_buffer(big, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+            // the buffer's own allocation may reclaim idle textures: not the image this upload fills (a texture's
+            // first upload comes before its draw marks it drawn; console boot 32: the band copies then went to a
+            // retired image, vulkan4xenon refused them and the console stopped)
+            const Image* outer = g_makingImage;
+            g_makingImage = &im;
+            bool own = !bands && make_buffer(big, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            g_makingImage = outer;
+            if (own) {
                 src = &big;
                 off = 0;
             } else {
@@ -1333,6 +1355,8 @@ bool make_device() {
 #define GLVK_LOAD_DEVICE(name) name = (PFN_##name)vkGetDeviceProcAddr(g_dev, #name);
     GLVK_DEVICE(GLVK_LOAD_DEVICE)
     vkGetDeviceQueue(g_dev, g_family, 0, &g_queue);
+    g_glThread = std::this_thread::get_id();
+    g_memoryPressureHook = gl_vk_memory_pressure;
     recomp_log("gl_vk: %s, depth %s", props.deviceName, g_depthFormat == VK_FORMAT_D32_SFLOAT ? "D32" : "D24S8");
     g_tickNs = props.limits.timestampPeriod;
     if (g_tickNs > 0 && vkCreateQueryPool && vkCmdWriteTimestamp) {
