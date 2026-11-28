@@ -10,6 +10,7 @@
 #include "vfile.h"
 #include <math.h>
 #include <vector>
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <mutex>
@@ -723,5 +724,96 @@ extern "C" int hle_sprite_colors_copy(X86* c) {
     c->r[1] = 0;                                         // rep movsd's count
     c->r[2] = 0xff;
     c->r[4] = esp + 8;
+    return 1;
+}
+
+// The menus' sprites that are nowhere near the screen (translate.py HOST). The menu manager's render (F_98a040) draws
+// its background and then every one of its ~24 menus each frame, each at the camera's offset plus the menu's place
+// on the menu sheet, whether that page is on screen or pages away: ~230 sprite renders, ~1,800 layer renders and
+// ~930 quads a frame, of which ~80 reach the screen (the batch drops the rest only after they are built). On the
+// console that work was most of the menu's frame (~26-32 ms). While the menu manager renders, a sprite render
+// (F_40a030: this ecx, then the position, two clamp vectors; ret 12) whose position lies more than a margin of
+// screens outside the screen (its width and height: the game's floats at 0xC78DC4 and 0xC78EDC) is skipped: none of
+// its layers could reach the screen. ISAAC360_MENU_CULL=0 draws them all; ISAAC360_MENU_CULL_MARGIN (screens, 0.5)
+// sets the margin; ISAAC360_MENU_CULL_LOG=1 logs each 600 frames' sprite renders and those beyond several margins.
+extern "C" void F_98a040(X86* c);
+namespace {
+std::atomic<X86*> g_menuRenderCpu(nullptr);     // the CPU inside the menu manager's render (the main thread)
+int g_menuCull = -1;
+float g_menuMargin = 0.5f;
+bool g_menuCullLog = false;
+uint64_t g_menuSprites = 0, g_menuBeyond[4] = {0, 0, 0, 0};
+uint64_t g_menuTexts = 0, g_menuTextBeyond[4] = {0, 0, 0, 0};
+float g_menuTextMargin = 1.0f;
+const float kMenuMargins[4] = {0.25f, 0.5f, 1.0f, 2.0f};
+uint32_t g_menuRenders = 0;
+
+void menu_cull_init() {
+    if (g_menuCull >= 0) return;
+    const char* v = getenv("ISAAC360_MENU_CULL");
+    g_menuCull = !v || atoi(v) != 0;
+    if ((v = getenv("ISAAC360_MENU_CULL_MARGIN"))) g_menuMargin = (float)atof(v);
+    if ((v = getenv("ISAAC360_MENU_CULL_TEXT_MARGIN"))) g_menuTextMargin = (float)atof(v);
+    g_menuCullLog = getenv("ISAAC360_MENU_CULL_LOG") && atoi(getenv("ISAAC360_MENU_CULL_LOG"));
+}
+}  // namespace
+
+extern "C" int hle_menu_render(X86* c) {
+    menu_cull_init();
+    if (!g_menuCull && !g_menuCullLog) return 0;
+    if (g_menuRenderCpu.load(std::memory_order_relaxed) == c) return 0;      // the call below
+    g_menuRenderCpu.store(c, std::memory_order_relaxed);
+    F_98a040(c);
+    g_menuRenderCpu.store(nullptr, std::memory_order_relaxed);
+    if (g_menuCullLog && ++g_menuRenders == 600) {
+        recomp_log("menu cull: %.1f sprite renders a frame; beyond 0.25 screens %.1f, 0.5 %.1f, 1 %.1f, 2 %.1f (margin %.2f, %s)",
+                   g_menuSprites / 600.0, g_menuBeyond[0] / 600.0, g_menuBeyond[1] / 600.0, g_menuBeyond[2] / 600.0,
+                   g_menuBeyond[3] / 600.0, g_menuMargin, g_menuCull ? "culling" : "not culling");
+        recomp_log("menu cull: %.1f text draws a frame; beyond 0.25 screens %.1f, 0.5 %.1f, 1 %.1f, 2 %.1f (margin %.2f)",
+                   g_menuTexts / 600.0, g_menuTextBeyond[0] / 600.0, g_menuTextBeyond[1] / 600.0,
+                   g_menuTextBeyond[2] / 600.0, g_menuTextBeyond[3] / 600.0, g_menuTextMargin);
+        g_menuRenders = 0;
+        g_menuSprites = g_menuBeyond[0] = g_menuBeyond[1] = g_menuBeyond[2] = g_menuBeyond[3] = 0;
+        g_menuTexts = g_menuTextBeyond[0] = g_menuTextBeyond[1] = g_menuTextBeyond[2] = g_menuTextBeyond[3] = 0;
+    }
+    return 1;
+}
+
+extern "C" int hle_menu_sprite_render(X86* c) {
+    if (g_menuRenderCpu.load(std::memory_order_relaxed) != c) return 0;
+    uint32_t esp = c->r[4], pos = RD32(esp + 4);
+    if (!pos) return 0;
+    float x = RDF(pos), y = RDF(pos + 4), w = RDF(0xC78DC4), h = RDF(0xC78EDC);
+    if (!(x == x && y == y && w > 0.0f && h > 0.0f)) return 0;
+    // how far outside the screen, in screens (0 on it)
+    float dx = x < 0.0f ? -x / w : x > w ? (x - w) / w : 0.0f;
+    float dy = y < 0.0f ? -y / h : y > h ? (y - h) / h : 0.0f;
+    float d = dx > dy ? dx : dy;
+    if (g_menuCullLog) {
+        ++g_menuSprites;
+        for (int i = 0; i < 4; ++i) g_menuBeyond[i] += d > kMenuMargins[i];
+    }
+    if (!g_menuCull || d <= g_menuMargin) return 0;
+    c->r[4] = esp + 16;                                  // its return address and three arguments
+    return 1;
+}
+
+// The menus' text likewise: the font's string draw (F_a1bd80: the font ecx, x and y in xmm2 and xmm3's first lanes,
+// nine stack words; ret 0x24) while the menu manager renders, its position more than ISAAC360_MENU_CULL_TEXT_MARGIN
+// screens (1: a string is drawn from its box, centred strings reach either side of it) outside the screen. ~1,350
+// characters a frame were set (UTF-8 decode, glyph search, a quad each) for the ~80 quads that reach it.
+extern "C" int hle_menu_text_draw(X86* c) {
+    if (g_menuRenderCpu.load(std::memory_order_relaxed) != c) return 0;
+    float x = c->x[2].f[X32(0)], y = c->x[3].f[X32(0)], w = RDF(0xC78DC4), h = RDF(0xC78EDC);
+    if (!(x == x && y == y && w > 0.0f && h > 0.0f)) return 0;
+    float dx = x < 0.0f ? -x / w : x > w ? (x - w) / w : 0.0f;
+    float dy = y < 0.0f ? -y / h : y > h ? (y - h) / h : 0.0f;
+    float d = dx > dy ? dx : dy;
+    if (g_menuCullLog) {
+        ++g_menuTexts;
+        for (int i = 0; i < 4; ++i) g_menuTextBeyond[i] += d > kMenuMargins[i];
+    }
+    if (!g_menuCull || d <= g_menuTextMargin) return 0;
+    c->r[4] += 40;                                       // its return address and nine arguments
     return 1;
 }

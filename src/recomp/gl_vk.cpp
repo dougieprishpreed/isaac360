@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <map>
+#include <math.h>
 #include <set>
 #include <stdarg.h>
 #include <stdio.h>
@@ -916,6 +917,15 @@ void upload_rgba(Image& im, int x, int y, int w, int h, const uint8_t* rgba, boo
                 logged = true;
                 recomp_log("gl_vk: %dx%d updates of a %dx%d image from write-combined memory (drawn on the GPU)", w, h,
                            im.w, im.h);
+            }
+            // the rate they come at (a video's frames: the decoder keeping up shows as its own frame rate)
+            static uint32_t drawnCount = 0;
+            static WaitClock::time_point drawnStart;
+            if (drawnCount++ % 300 == 0) {
+                if (drawnCount > 1)
+                    recomp_log("gl_vk: 300 frame updates in %.1f s (%.1f a second)", since(drawnStart) / 1000.0,
+                               300000.0 / since(drawnStart));
+                drawnStart = WaitClock::now();
             }
             src = &big;
             off = 0;
@@ -2664,6 +2674,86 @@ void draw(uint32_t mode, int count, uint32_t indexType, uint32_t indices, int fi
                 memcpy(&z, &bits[2], 4);
                 if (z < st.zmin) st.zmin = z;
                 if (z > st.zmax) st.zmax = z;
+            }
+        }
+    }
+    // ISAAC360_OFFSCREEN=1 (a diagnostic): each 600 frames, per program, the quads drawn a frame, those wholly off the
+    // target (all corners past one edge after Transform), and the target pixels the quads cover (clipped to the
+    // target) with the plain twin and without; for a program with a twin, the pixels each effect kept from it
+    static const bool offscreen = getenv("ISAAC360_OFFSCREEN") && atoi(getenv("ISAAC360_OFFSCREEN"));
+    if (offscreen && count >= 3) {
+        struct AreaStats {
+            double quads, off, pxPlain, pxFull, pxWhy[4];
+        };
+        static std::map<std::string, AreaStats> stats;
+        static uint32_t since = 0;
+        int posAt = -1, xf = -1;
+        for (size_t a = 0; a < p.attrs.size(); ++a)
+            if (p.attrs[a].name == "Position") posAt = p.attrs[a].offset / 4;
+        for (size_t u = 0; u < p.uniforms.size(); ++u)
+            if (p.uniforms[u].name == "Transform" && p.uniforms[u].bytes == 64) xf = p.uniforms[u].offset;
+        if (posAt >= 0 && xf >= 0) {
+            float m[16];
+            memcpy(m, p.push + xf, 64);
+            const float* packed = (const float*)(f->vertices.map + f->vOff);
+            AreaStats& st = stats[p.desc->label];
+            bool why[4] = {false, false, false, false};
+            if (p.fsPlain != VK_NULL_HANDLE && p.plainUniforms && !plain) {
+                uint32_t b[4];
+                memcpy(b, p.push + p.plainU[0], 16);
+                why[0] = (b[3] & 0x7fffffffu) != 0;
+                memcpy(b, p.push + p.plainU[1], 12);
+                why[1] = ((b[0] | b[1] | b[2]) & 0x7fffffffu) != 0;
+                memcpy(b, p.push + p.plainU[2], 4);
+                float pa;
+                memcpy(&pa, b, 4);
+                why[2] = pa > 0.0f;
+                memcpy(b, p.push + p.plainU[3], 12);
+                float cz;
+                memcpy(&cz, &b[2], 4);
+                why[3] = ((b[0] | b[1]) & 0x7fffffffu) != 0 || cz > 0.0f;
+            }
+            for (int i = 0; i + 2 < count; i += 3) {
+                float sx[3], sy[3];
+                int outside[4] = {0, 0, 0, 0};
+                for (int k = 0; k < 3; ++k) {
+                    const float* v = packed + (size_t)(idx[(size_t)(i + k)] - lo) * (size_t)(p.stride / 4) + posAt;
+                    float cx = m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12];
+                    float cy = m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13];
+                    float cw = m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15];
+                    outside[0] += cx < -cw;
+                    outside[1] += cx > cw;
+                    outside[2] += cy < -cw;
+                    outside[3] += cy > cw;
+                    float nx = cw != 0.0f ? cx / cw : 0.0f, ny = cw != 0.0f ? cy / cw : 0.0f;
+                    sx[k] = (nx < -1.0f ? -1.0f : nx > 1.0f ? 1.0f : nx) * 0.5f * (float)g_passW;
+                    sy[k] = (ny < -1.0f ? -1.0f : ny > 1.0f ? 1.0f : ny) * 0.5f * (float)g_passH;
+                }
+                double area = fabs((double)(sx[1] - sx[0]) * (sy[2] - sy[0]) - (double)(sx[2] - sx[0]) * (sy[1] - sy[0])) / 2;
+                if (i % 6 == 0) {
+                    st.quads += 1;
+                    if (outside[0] == 3 || outside[1] == 3 || outside[2] == 3 || outside[3] == 3) st.off += 1;
+                }
+                if (plain) st.pxPlain += area;
+                else st.pxFull += area;
+                for (int w = 0; w < 4; ++w)
+                    if (why[w]) st.pxWhy[w] += area;
+            }
+        }
+        static uint32_t lastFrame = 0;
+        if (gl_frame_count() != lastFrame) {
+            lastFrame = gl_frame_count();
+            if (++since == 600) {
+                since = 0;
+                for (std::map<std::string, AreaStats>::iterator it = stats.begin(); it != stats.end(); ++it) {
+                    const AreaStats& a = it->second;
+                    recomp_log("offscreen: frame %u, %s: %.1f quads a frame, %.1f wholly off; %.0f K pixels plain, %.0f K "
+                               "full (colorize %.0f K, offset %.0f K, pixelation %.0f K, clip %.0f K) a frame",
+                               lastFrame, it->first.c_str(), a.quads / 600, a.off / 600, a.pxPlain / 600000,
+                               a.pxFull / 600000, a.pxWhy[0] / 600000, a.pxWhy[1] / 600000, a.pxWhy[2] / 600000,
+                               a.pxWhy[3] / 600000);
+                }
+                stats.clear();
             }
         }
     }

@@ -123,6 +123,18 @@ HOST = {
     # Repentance+ only (shims_rplus.cpp): the sprite colours a menu frame builds ~6,900 times
     0xa0f550: 'hle_kcolor_argb',              # KColor from a 0xAARRGGBB word (this ecx, the word; ret 4)
     0xa10fa0: 'hle_sprite_colors_copy',       # the sprite colour set's copy constructor (this ecx, source; ret 4)
+    # the menus' sprites far off the screen (shims_rplus.cpp)
+    0x98a040: 'hle_menu_render',              # the menu manager's render (it runs, the cull on around it)
+    0x40a030: 'hle_menu_sprite_render',       # an ANM2 sprite's render (this ecx, position, two clamps; ret 12)
+    0xa1bd80: 'hle_menu_text_draw',           # a font's string draw (font ecx, x xmm2, y xmm3; ret 0x24)
+    # the videos on a host Theora decoder (hle_theora.cpp; all cdecl)
+    0xadffc0: 'hle_theora_headerin',          # th_decode_headerin(info, tc, setup, op)
+    0xade980: 'hle_theora_alloc',             # th_decode_alloc(info, setup)
+    0xadeb70: 'hle_theora_free',              # th_decode_free(dec)
+    0xade9f0: 'hle_theora_ctl',               # th_decode_ctl(dec, req, buf, size)
+    0xadebd0: 'hle_theora_packetin',          # th_decode_packetin(dec, op, granpos)
+    0xadf8c0: 'hle_theora_ycbcr_out',         # th_decode_ycbcr_out(dec, ycbcr)
+    0xaccdd0: 'hle_yuv_rgb24_row',            # libyuv's I422ToRGB24Row_C(y, u, v, dst, constants, width)
 }
 
 M = ix.Mnemonic
