@@ -12,10 +12,12 @@ everything), and the game's runtime DLLs rebased (tools/recomp/rebase.py). Layou
   isaac360_args.txt        options (--mem MB: the guest address space; NAME=value: a setting the PC takes from
                          the environment, e.g. ISAAC360_SHOTS=600,1200 for screenshots beside the XEX)
 
-    py -3 tools/stage_console.py [--xex build/console/recomp/default.xex] [--out build/console/isaac360] [--ending-test]
+    py -3 tools/stage_console.py [--xex build/console/recomp/default.xex] [--out build/console/isaac360]
+                                 [--ending-test] [--effects-test]
 
---ending-test adds tools/ending_test.lua (the player takes no damage) to an overlay copy of the game's
-resources/scripts/main.lua in save/overlay, for testing the ending; staging without it removes that copy.
+--ending-test adds tools/ending_test.lua (the player takes no damage) and --effects-test tools/effects_test.lua (each
+new run starts with a tour of the screen effects) to an overlay copy of the game's resources/scripts/main.lua in
+save/overlay; staging without either removes that copy.
 Players get the same folder from tools/convert/360convert.py (360convert.exe) and their own default.xex.
 
 Copy the output folder to the console's drive and start default.xex from the dashboard of a console that runs
@@ -63,21 +65,24 @@ def stage_game(out):
     return len(files), copied, total
 
 
-ENDING_TEST_MARK = b'-- isaac360 ending test'
+TEST_MARKS = (b'-- isaac360 ending test', b'-- isaac360 effects test')
 
 
-def stage_ending_test(out, on):
-    """The ending test script on the game's main.lua in the save overlay (read before the game's own), or none."""
+def stage_test_scripts(out, ending, effects):
+    """The test scripts asked for (tools/ending_test.lua, tools/effects_test.lua) on the game's main.lua in the save
+    overlay (read before the game's own), or no overlay copy when neither is."""
     path = os.path.join(out, 'save', 'overlay', 'resources', 'scripts', 'main.lua')
-    if on:
+    scripts = [name for name, on in (('ending_test.lua', ending), ('effects_test.lua', effects)) if on]
+    if scripts:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, 'wb') as f:
             f.write(open(os.path.join(GAME, 'resources', 'scripts', 'main.lua'), 'rb').read())
-            f.write(b'\n\n' + open(os.path.join(ROOT, 'tools', 'ending_test.lua'), 'rb').read())
-        print('ending test: the player takes no damage (%s)' % path)
-    elif os.path.isfile(path) and ENDING_TEST_MARK in open(path, 'rb').read():
+            for name in scripts:
+                f.write(b'\n\n' + open(os.path.join(ROOT, 'tools', name), 'rb').read())
+        print('test scripts: %s (%s)' % (', '.join(scripts), path))
+    elif os.path.isfile(path) and any(m in open(path, 'rb').read() for m in TEST_MARKS):
         os.remove(path)
-        print('ending test removed')
+        print('test scripts removed')
 
 
 def main():
@@ -85,6 +90,8 @@ def main():
     ap.add_argument('--xex', default=os.path.join(ROOT, 'build', 'console', 'recomp', 'default.xex'))
     ap.add_argument('--out', default=os.path.join(ROOT, 'build', 'console', 'isaac360'))
     ap.add_argument('--ending-test', action='store_true', help='the player takes no damage (tools/ending_test.lua)')
+    ap.add_argument('--effects-test', action='store_true',
+                    help='each new run starts with a tour of the screen effects (tools/effects_test.lua)')
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     count, copied, total = stage_game(args.out)
@@ -103,7 +110,7 @@ def main():
     if os.path.isdir(licenses):
         shutil.copytree(licenses, os.path.join(args.out, 'licenses'), dirs_exist_ok=True)
     os.makedirs(os.path.join(args.out, 'save'), exist_ok=True)
-    stage_ending_test(args.out, args.ending_test)
+    stage_test_scripts(args.out, args.ending_test, args.effects_test)
     args_file = os.path.join(args.out, 'isaac360_args.txt')
     if not os.path.isfile(args_file):
         with open(args_file, 'w', newline='\r\n') as f:

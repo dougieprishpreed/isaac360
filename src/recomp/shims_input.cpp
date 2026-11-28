@@ -55,7 +55,13 @@ void key(char c, HostPad& p) {
 // that drifts at rest walks Isaac slowly. ISAAC360_DEADZONE (percent of full tilt, default 24: XInput's own
 // XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, 7849) clears a stick inside it and scales the rest so full tilt stays full;
 // 0 passes them raw, 100 turns the sticks off (the d-pad still moves).
+// A worn stick can drift past any dead zone (console boot 31: it fought the d-pad): while a d-pad direction is held
+// the left stick reads centred, and while a face button (A, B, X, Y: the shots) is held the right stick does, so the
+// buttons always win. ISAAC360_DPAD_FIRST=0 turns that off.
 void apply_deadzone(HostPad& p) {
+    static const bool buttonsFirst = !getenv("ISAAC360_DPAD_FIRST") || atoi(getenv("ISAAC360_DPAD_FIRST")) != 0;
+    if (buttonsFirst && (p.buttons & 0x000f)) p.lx = p.ly = 0;         // XINPUT_GAMEPAD_DPAD_UP/DOWN/LEFT/RIGHT
+    if (buttonsFirst && (p.buttons & 0xf000)) p.rx = p.ry = 0;         // A, B, X, Y
     static const int percent = getenv("ISAAC360_DEADZONE") ? atoi(getenv("ISAAC360_DEADZONE")) : 24;
     if (percent <= 0) return;
     const double dz = percent >= 100 ? 32768.0 : 32767.0 * percent / 100.0;

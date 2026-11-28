@@ -49,7 +49,8 @@ def main():
     os.makedirs(scripts)
     with open(os.path.join(scripts, 'main.lua'), 'wb') as f:
         f.write(open(os.path.join(ROOT, 'game', 'resources', 'scripts', 'main.lua'), 'rb').read())
-        f.write(b'\n\n' + open(os.path.join(ROOT, 'tools', 'recomp', 'coverage_mod', args.mod + '.lua'), 'rb').read())
+        mod = args.mod if os.path.isfile(args.mod) else os.path.join(ROOT, 'tools', 'recomp', 'coverage_mod', args.mod + '.lua')
+        f.write(b'\n\n' + open(mod, 'rb').read())
     for old in glob.glob(os.path.join(ROOT, 'build', 'recomp', 'shot_*.bmp')):
         os.remove(old)
     # the game writes log.txt only when it exits cleanly: its lines (and the script's "cov:") come from the printf

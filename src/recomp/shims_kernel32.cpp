@@ -30,6 +30,10 @@
 
 uint32_t shim_proc_address(const std::string& module, const std::string& name);   // shims_all.cpp
 
+// the main thread's QueryPerformanceCounter reads (k_QueryPerformanceCounter; shims_gl.cpp's time lines)
+uint64_t g_mainClockReads = 0;
+uint64_t shims_main_clock_reads() { return g_mainClockReads; }
+
 // ------------------------------------------------------------------------------------------------ biased locks
 // (guest_lock.h) The handover of the main thread's biased locks to another thread that wants one: the asker lists
 // the lock and waits until the main thread has served the list (between its lock operations, guest_lock_main_check)
@@ -343,9 +347,13 @@ std::chrono::steady_clock::time_point g_t0 = std::chrono::steady_clock::now();
 uint64_t now_us() {
     return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - g_t0).count();
 }
-// the frame limiter polls it in a loop without locking (40,000 times a frame): the main thread serves handovers here
+// the frame limiter polls it in a loop without locking (40,000 times a frame): the main thread serves handovers here.
+// Its reads on the main thread are counted (the time lines: Repentance+'s limiter spins on it when it paces frames).
 void k_QueryPerformanceCounter(X86* c) {
-    if (guest_thread(c)->id == g_lockMainId) guest_lock_main_check();
+    if (guest_thread(c)->id == g_lockMainId) {
+        ++g_mainClockReads;
+        guest_lock_main_check();
+    }
     WR64(ARG(c, 0), now_us());
     RET_STD(c, 1, 1);
 }

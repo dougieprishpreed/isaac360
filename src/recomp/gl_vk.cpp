@@ -531,6 +531,12 @@ void free_buffer(Buffer& b) {
     memset(&b, 0, sizeof(b));
 }
 
+// The image make_image is making: reclaim_images leaves it alone. A texture gets its image at its first draw
+// (materialize), before the draw records it as drawn, so it looked idle: the reclaim retired the image being made,
+// zeroing its handle, and the retry bound memory to and made a view of a null image (console boot 31: the menu's
+// load after "exit game", vulkan4xenon "not supported: image views other than the whole of an image", then a freeze).
+const Image* g_makingImage = 0;
+
 bool make_image(Image& im, int w, int h, VkFormat format, bool depth) {
     memset(&im, 0, sizeof(im));
     VkImageCreateInfo ii;
@@ -564,8 +570,17 @@ bool make_image(Image& im, int w, int h, VkFormat format, bool depth) {
     ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = (uint32_t)type;
-    bool got = type >= 0 && vkAllocateMemory(g_dev, &ai, 0, &im.mem) == VK_SUCCESS;
-    if (!got && type >= 0 && reclaim_images()) got = vkAllocateMemory(g_dev, &ai, 0, &im.mem) == VK_SUCCESS;
+    // ISAAC360_FAIL_IMAGE_ALLOC=N: every Nth image's first allocation fails (the console's out-of-memory path on the PC)
+    static const int failEvery = getenv("ISAAC360_FAIL_IMAGE_ALLOC") ? atoi(getenv("ISAAC360_FAIL_IMAGE_ALLOC")) : 0;
+    static int allocs = 0;
+    bool forcedFail = failEvery > 0 && ++allocs % failEvery == 0;
+    bool got = type >= 0 && !forcedFail && vkAllocateMemory(g_dev, &ai, 0, &im.mem) == VK_SUCCESS;
+    if (!got && type >= 0) {
+        g_makingImage = &im;
+        bool freed = reclaim_images();
+        g_makingImage = 0;
+        if (freed) got = vkAllocateMemory(g_dev, &ai, 0, &im.mem) == VK_SUCCESS;
+    }
     if (!got) {
         recomp_log("gl_vk: no memory for a %dx%d image", w, h);
         vkDestroyImage(g_dev, im.image, 0);
@@ -2082,7 +2097,9 @@ bool reclaim_images() {
     pool_trim(0);
     for (std::map<uint32_t, Texture>::iterator it = g_textures.begin(); it != g_textures.end(); ++it) {
         Texture& t = it->second;
-        if (!t.img.image || !has_pixels(t) || t.target || t.drawFrame + 1 >= gl_frame_count()) continue;
+        if (!t.img.image || !has_pixels(t) || t.target || t.drawFrame + 1 >= gl_frame_count() ||
+            &t.img == g_makingImage)
+            continue;
         if (g_inPass && t.img.view == g_passKey.color) end_pass();
         freed += t.img.bytes;
         retire_image(t.img);

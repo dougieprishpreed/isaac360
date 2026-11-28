@@ -27,6 +27,10 @@ const uint32_t kVorbisGetSamples = 0xaa7fb0;
 const uint32_t kPlayerVtable = 0, kSetColor = 0;
 // the engine's reference count add-ref (ISAAC360_BENCH)
 const uint32_t kRefcountAdd = 0x40c690;
+// the run's loading screen (shims_gl.cpp's load frames): the manager's pointer, its two pictures (texture objects with
+// their GL names at kTextureName; F_951f60 loads them, v1.7.5 +0x4A364) and the frame counter the drawing alternates
+// them by (F_9522b0: the second picture while the count mod 16 is 8 or more; v1.7.5 +0x4A230). v1.7.5: 0xBC9B0C, 0x78.
+const uint32_t kManagerPtr = 0xc7169c, kLoadPictures = 0x4ae0c, kLoadCounter = 0x4abbc, kTextureName = 0x58;
 // the job worker's loop (0xA9E950, Repentance+'s worker thread): the return address of its queue lock's lock call;
 // the worker object holds its flags at +0 (bit 1: stop), the queued count at +0x1C and the lock object at +0x20
 // (shims_kernel32.cpp's idle wait). 0: not in this version.
