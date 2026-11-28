@@ -1,4 +1,4 @@
--- isaac360 effects test (tools/stage_console.py --effects-test): each NEW run starts with a tour of the screen effects
+-- isaac360 effects test (tools/stage_console.py --effects-test): each NEW run on NORMAL starts with a tour of the effects
 -- the console draws with its own shaders, one every eight seconds, its name on the screen and the player unhurt:
 -- a pill (bloom), Retro Vision (pixelation), Wavy Cap (the wobble), the Death card (smoke over the room), the Tower
 -- card and Mama Mega! (explosions, shockwaves), then the floors with water and heat (Downpour, Dross, Burning
@@ -53,7 +53,7 @@ local steps = {
 }
 
 isaac360EffectsTest:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, function(_, continued)
-    if continued then return end
+    if continued or Game().Difficulty ~= Difficulty.DIFFICULTY_NORMAL then return end
     tour.updates, tour.step = 0, 1
     say("starting: eight seconds an effect")
 end)
