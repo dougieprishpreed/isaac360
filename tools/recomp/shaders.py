@@ -648,9 +648,15 @@ def main():
                 plain = PLAIN_VARIANTS[label]
                 vglsl, fglsl, pmeta = program(vs.decode('latin-1'), plain, label + '#plain')
                 if pmeta != meta:
-                    # Repentance+'s coloroffset takes its effects as uniforms of its fragment stage, linked with a
-                    # shared vertex stage: no per-vertex effects to test, so no twin (gl_vk.cpp draws it as it is)
-                    print('%-40s no plain twin: its effects are not per-vertex attributes here' % label)
+                    # Repentance+'s coloroffset takes its effects as uniforms of its fragment stage (v1.7.5: per-
+                    # vertex attributes): the twin declares them too, unused, so its push constants lie as the
+                    # program's, and gl_vk.cpp tests them once a draw
+                    decls = [ln for ln in fs.decode('latin-1').splitlines()
+                             if re.match(r'\s*uniform\s+(?!sampler)\w+\s+\w+\s*;', ln)]
+                    plain = '\n'.join(decls) + '\n' + plain
+                    vglsl, fglsl, pmeta = program(vs.decode('latin-1'), plain, label + '#plain')
+                if pmeta != meta:
+                    print('%-40s no plain twin: its layout differs (%s / %s)' % (label, pmeta, meta))
                     continue
                 pv = blob(compile_spv(vglsl, 'vert', tmp, tag + 'p'), 'vert')
                 pf = blob(compile_spv(fglsl, 'frag', tmp, tag + 'p'), 'frag')

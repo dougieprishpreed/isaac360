@@ -365,12 +365,24 @@ def check(tag, index, samples):
     return line, bad > 0 or vbad
 
 
+def row_of(tag):
+    """The GLVK_PROGRAMS row (and shader_samples.txt index) of a GLSL file's tag: shaders.py writes program i as pII
+    and its plain twin, the row after it, as pIIp, so each twin before shifts the rows after."""
+    import re
+    twin = tag.endswith('p')
+    n = int(tag[1:-1] if twin else tag[1:])
+    twins = sum(1 for f in os.listdir(GLSL) if re.match(r'p\d+p\.frag$', f) and int(f[1:-6]) < n)
+    return n + twins + (1 if twin else 0)
+
+
 def main():
     samples = read_samples()
-    tags = sys.argv[1:] or sorted(f[:-5] for f in os.listdir(GLSL) if f.endswith('.frag') and f[1:-5].isdigit())
+    tags = sys.argv[1:] or sorted((f[:-5] for f in os.listdir(GLSL) if f.endswith('.frag') and
+                                   (f[1:-5].isdigit() or (f[-6] == 'p' and f[1:-6].isdigit()))),
+                                  key=lambda t: (int(t[1:-1] if t.endswith('p') else t[1:]), t.endswith('p')))
     failed = False
     for tag in tags:
-        line, bad = check(tag, int(tag[1:]), samples)
+        line, bad = check(tag, row_of(tag), samples)
         failed = failed or bad
         print(line, flush=True)
     sys.exit(1 if failed else 0)

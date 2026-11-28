@@ -221,6 +221,10 @@ struct Program {
     // z <= 0); -1: none
     VkShaderModule fsPlain;
     int plainAt[4];
+    // Repentance+: the effects are uniforms; their push constant offsets (Colorize, ColorOffset, PixelationAmount,
+    // ClipPlane), and whether the twin is chosen by them
+    int plainU[4];
+    bool plainUniforms;
 };
 
 struct VertexArray {
@@ -1714,7 +1718,8 @@ bool link(Program& p) {
     p.vs = make_module(p.desc->vs, p.desc->vsWords);
     p.fs = make_module(p.desc->fs, p.desc->fsWords);
     p.fsPlain = VK_NULL_HANDLE;
-    for (int i = 0; i < 4; ++i) p.plainAt[i] = -1;
+    for (int i = 0; i < 4; ++i) p.plainAt[i] = p.plainU[i] = -1;
+    p.plainUniforms = false;
     static const bool plainOn = !getenv("ISAAC360_PLAIN_SPRITES") || atoi(getenv("ISAAC360_PLAIN_SPRITES")) != 0;
     std::string twin = std::string(p.desc->label) + "#plain";
     for (size_t i = 0; plainOn && i < sizeof(GLVK_PROGRAMS) / sizeof(GLVK_PROGRAMS[0]); ++i)
@@ -1726,8 +1731,20 @@ bool link(Program& p) {
                     if (p.attrs[a].name == names[n]) p.plainAt[n] = (int)a;
                 all = all && p.plainAt[n] >= 0;
             }
-            if (all) p.fsPlain = make_module(GLVK_PROGRAMS[i].fs, GLVK_PROGRAMS[i].fsWords);
+            // Repentance+: the same four as uniforms (Colorize, ColorOffset, PixelationAmount, ClipPlane), tested once
+            // a draw on their push constants (plainUniforms)
+            static const char* const unames[4] = {"Colorize", "ColorOffset", "PixelationAmount", "ClipPlane"};
+            static const int ubytes[4] = {16, 12, 4, 12};
+            bool uniformsAll = true;
+            for (int n = 0; n < 4; ++n) {
+                p.plainU[n] = -1;
+                for (size_t u = 0; u < p.uniforms.size(); ++u)
+                    if (p.uniforms[u].name == unames[n] && p.uniforms[u].bytes == ubytes[n]) p.plainU[n] = p.uniforms[u].offset;
+                uniformsAll = uniformsAll && p.plainU[n] >= 0;
+            }
+            if (all || uniformsAll) p.fsPlain = make_module(GLVK_PROGRAMS[i].fs, GLVK_PROGRAMS[i].fsWords);
             else log_once("gl_vk: %s's plain twin lacks its attributes", p.desc->label);
+            p.plainUniforms = !all && uniformsAll;
         }
     p.linked = true;
     return true;
@@ -2554,6 +2571,23 @@ void draw(uint32_t mode, int count, uint32_t indexType, uint32_t indices, int fi
     // each of a sprite vertex's 22 floats.
     uint32_t* out = (uint32_t*)(f->vertices.map + f->vOff);
     bool plain = p.fsPlain != VK_NULL_HANDLE;
+    if (plain && p.plainUniforms) {
+        // Repentance+'s coloroffset: plain when Colorize.a is 0, ColorOffset 0, PixelationAmount at most 0 and the clip
+        // plane's xy 0 with z at most 0, as the vertices' attributes were tested in v1.7.5 (the same bit tests)
+        uint32_t b[16];
+        #define UZ_(x) (((x) & 0x7fffffffu) == 0)
+        #define UNP_(x) (UZ_(x) || ((int32_t)(x) < 0 && ((x) & 0x7fffffffu) <= 0x7f800000u))
+        memcpy(b, p.push + p.plainU[0], 16);
+        plain = UZ_(b[3]);
+        memcpy(b, p.push + p.plainU[1], 12);
+        plain = plain && UZ_(b[0]) && UZ_(b[1]) && UZ_(b[2]);
+        memcpy(b, p.push + p.plainU[2], 4);
+        plain = plain && UNP_(b[0]);
+        memcpy(b, p.push + p.plainU[3], 12);
+        plain = plain && UZ_(b[0]) && UZ_(b[1]) && UNP_(b[2]);
+        #undef UZ_
+        #undef UNP_
+    }
     for (uint32_t v = 0; v < nverts; ++v) {
         for (size_t a = 0; a < p.attrs.size(); ++a) {
             const Attr& at = p.attrs[a];
@@ -3542,7 +3576,8 @@ void vk_glCreateProgram(X86* c) {
     p.desc = 0;
     p.linked = false;
     p.vs = p.fs = p.fsPlain = VK_NULL_HANDLE;
-    for (int i = 0; i < 4; ++i) p.plainAt[i] = -1;
+    for (int i = 0; i < 4; ++i) p.plainAt[i] = p.plainU[i] = -1;
+    p.plainUniforms = false;
     RET_STD(c, 0, name);
 }
 void vk_glAttachShader(X86* c) {
