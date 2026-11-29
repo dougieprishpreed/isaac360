@@ -75,6 +75,7 @@ uint32_t guest_call(X86* c, uint32_t fn, int nargs, const uint32_t* args, bool s
 // a host function callable from guest code at a thunk address (callbacks the shims hand out)
 uint32_t thunk_for(ShimFn fn, const char* name);
 const char* current_thunk_name();       // the import or thunk being run (for shared trap shims)
+double recomp_seconds_running();          // seconds since the program started (its static initialisers)
 
 // threads: the context of the calling host thread
 X86* current_cpu();

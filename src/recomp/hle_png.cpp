@@ -81,3 +81,61 @@ extern "C" int hle_png_filter_row(X86* c) {
     c->r[4] = esp + 4;                                  // the return address; the caller pops the rest
     return 1;
 }
+
+// The game's premultiply of a decoded image (F_a663c0, translate.py HOST; called by the image loaders after libpng):
+// each RGBA pixel's colour bytes through a 256x256 table by its alpha (table[a * 256 + c]: 0xC13640, or 0xC23640 when
+// bit 3 of 0xC798E4 is clear), a pixel of alpha 0 zeroed, one of 255 left as it is. ecx the pixels, edx the width,
+// [esp+4] the height (the caller pops it). Translated it was a byte loop over every pixel of every image: 10% of the
+// PC's start-up (152 MB of font pages among 224 MB of images), 4-5% of a console exit's load. ISAAC360_PREMUL_CHECK=1
+// runs the game's own on the image and compares it with the host's on a copy.
+namespace {
+bool g_inPremulCheck = false;
+uint64_t g_premulImages = 0, g_premulDiffer = 0;
+
+void premultiply(uint8_t* p, uint32_t n, const uint8_t* table) {
+    for (uint32_t i = 0; i < n; ++i, p += 4) {
+        const uint8_t a = p[3];
+        if (a == 0xFF) continue;
+        if (!a) {
+            p[0] = p[1] = p[2] = p[3] = 0;
+            continue;
+        }
+        const uint8_t* t = table + ((uint32_t)a << 8);
+        p[0] = t[p[0]];
+        p[1] = t[p[1]];
+        p[2] = t[p[2]];
+    }
+}
+}  // namespace
+
+extern "C" int hle_premultiply(X86* c) {
+    if (g_inPremulCheck) return 0;
+    uint32_t px = c->r[1], w = c->r[2], esp = c->r[4];
+    uint32_t n = w * RD32(esp + 4);                     // imul: the 32-bit product
+    if (n && (px >= g_mem_size || (uint64_t)n * 4 > g_mem_size - px)) return 0;
+    const uint32_t table = (RD8(0xC798E4) & 8) ? 0xC13640u : 0xC23640u;
+    static int check = -1;
+    if (check < 0) check = getenv("ISAAC360_PREMUL_CHECK") ? 1 : 0;
+    if (check && n) {
+        std::vector<uint8_t> mine(g_mem + px, g_mem + px + (size_t)n * 4);
+        premultiply(&mine[0], n, g_mem + table);
+        uint32_t regs[8];
+        memcpy(regs, c->r, sizeof(regs));
+        uint32_t args[1] = {RD32(esp + 4)};
+        g_inPremulCheck = true;
+        guest_call(c, game::kPremultiply, 1, args, false);
+        g_inPremulCheck = false;
+        memcpy(c->r, regs, sizeof(regs));
+        ++g_premulImages;
+        if (memcmp(&mine[0], g_mem + px, mine.size()) != 0 && ++g_premulDiffer <= 8)
+            recomp_log("premultiply check: a %ux%u image differs", w, n / (w ? w : 1));
+        if (g_premulImages % 200 == 0)
+            recomp_log("premultiply check: %llu images, %llu differ", (unsigned long long)g_premulImages,
+                       (unsigned long long)g_premulDiffer);
+    } else if (n) {
+        premultiply(g_mem + px, n, g_mem + table);
+    }
+    c->r[0] = n ? px + 1 + 4 * n : 0xC13640u;          // eax as the game's leaves it (its callers reload theirs)
+    c->r[4] = esp + 4;                                  // the return address; the caller pops the height
+    return 1;
+}

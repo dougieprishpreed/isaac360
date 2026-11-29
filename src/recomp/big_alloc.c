@@ -119,6 +119,14 @@ static void release(void* p) {
 
 size_t spire_big_bytes(void) { return g_bytes; }
 
+/* isaac360: big requests the kernel's pages refused (memory or the table short), which newlib's heap took instead:
+   its arena keeps what it grows to (the memory parts line) */
+static volatile size_t g_fallbackBytes, g_fallbacks;
+void spire_big_fallbacks(size_t* count, size_t* bytes) {
+    *count = g_fallbacks;
+    *bytes = g_fallbackBytes;
+}
+
 /* isaac360: an allocation that finds no memory asks the host's emergency reserve (host_xsdk.cpp) once and tries
    again; the GL layer's next safe point makes room and takes the reserve back. Console boot 38 went back to the
    dashboard on one failed allocation (std::bad_alloc) in the menu's load after a run. The hook allocates nothing. */
@@ -136,6 +144,8 @@ void* __wrap_malloc(size_t n) {
         if (n >= BIG) {
             void* p = pages(n);
             if (p) return p;
+            ++g_fallbacks;
+            g_fallbackBytes += n;
         }
         void* p = __real_malloc(n);
         if (p || !n || !retry_after_failure(&tried)) return p;

@@ -31,6 +31,11 @@ uint8_t* g_mem = 0;
 // Asked when guest memory can't be committed (out of the heap lock, then the allocation is tried once more): the GL
 // layer gives back idle textures' images (gl_vk.cpp, on its own thread only). True if it freed any.
 bool (*g_memoryPressureHook)() = 0;
+// the program's start as its static initialisers ran (on the console: after the kernel loaded the XEX)
+static const std::chrono::steady_clock::time_point g_programStart = std::chrono::steady_clock::now();
+double recomp_seconds_running() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - g_programStart).count();
+}
 extern "C" const X86FuncEntry x86_functions_lua[];
 extern "C" const uint32_t x86_function_count_lua;
 extern "C" const X86FuncEntry x86_functions_msvcp[];

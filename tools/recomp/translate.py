@@ -102,6 +102,7 @@ PATCHES = {
 # v1.7.5's (the same code but for register choices and its callees' addresses; the Mutex's ready flag is now bit 0)
 HOST = {
     0xab2d80: 'hle_png_filter_row',
+    0xa663c0: 'hle_premultiply',              # a decoded image's colour times its alpha (ecx pixels, edx width, [esp+4] height)
     0xaaf9d0: 'hle_inflate',
     0xaaf700: 'hle_inflate_end',
     0xaa7fb0: 'hle_vorbis_get_samples',

@@ -44,12 +44,14 @@ struct HostPad {                                     // shims_input.cpp
 extern bool (*g_hostPadSource)(int index, HostPad* out);
 extern uint32_t (*g_hostFreeMemory)();             // shims_gl.cpp
 extern uint32_t (*g_hostHeapBytes)();
-extern void (*g_hostHeapParts)(uint32_t* arena, uint32_t* inUse, uint32_t* big);   // shims_gl.cpp
+extern void (*g_hostHeapParts)(uint32_t* arena, uint32_t* inUse, uint32_t* big, uint32_t* fallbacks,
+                               uint32_t* fallbackBytes);   // shims_gl.cpp
 extern bool (*g_hostReserveRelease)();               // shims_gl.cpp: the emergency reserve (below)
 extern int (*g_hostReserveTake)();
 extern uint32_t (*g_hostReserveUses)();
 void gl_note_free_memory(uint32_t bytes);           // shims_gl.cpp
 extern "C" size_t spire_big_bytes(void);            // src/recomp/big_alloc.c
+extern "C" void spire_big_fallbacks(size_t* count, size_t* bytes);
 extern "C" int (*spire_alloc_failed)(void);         // big_alloc.c: a malloc that found no memory asks it, then tries again
 extern std::atomic<bool> g_quitRequested;           // shims_gl.cpp: the game thread quits at its frame's end
 extern void (*g_hostQuit)();
@@ -267,11 +269,15 @@ uint32_t FreeMemory() {
 
 // the C heap newlib took from the kernel (it never gives back below its top) and the big blocks beside it
 uint32_t HostHeapBytes() { return (uint32_t)mallinfo().arena + (uint32_t)spire_big_bytes(); }
-void HostHeapParts(uint32_t* arena, uint32_t* inUse, uint32_t* big) {
+void HostHeapParts(uint32_t* arena, uint32_t* inUse, uint32_t* big, uint32_t* fallbacks, uint32_t* fallbackBytes) {
     struct mallinfo m = mallinfo();
     *arena = (uint32_t)m.arena;
     *inUse = (uint32_t)m.uordblks;
     *big = (uint32_t)spire_big_bytes();
+    size_t n = 0, bytes = 0;
+    spire_big_fallbacks(&n, &bytes);
+    *fallbacks = (uint32_t)n;
+    *fallbackBytes = (uint32_t)bytes;
 }
 
 void LogLine(const char* line) { recomp_log("%s", line); }

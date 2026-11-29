@@ -191,7 +191,8 @@ uint64_t shims_main_clock_reads();                          // shims_kernel32.cp
 uint32_t (*g_hostFreeMemory)() = 0;                // the console's free memory in bytes (host_xsdk.cpp), for the log
 uint32_t (*g_hostHeapBytes)() = 0;                 // the console's C heap and big blocks (host_xsdk.cpp)
 // the host heap's parts (host_xsdk.cpp): newlib's arena, the bytes in use in it, the big blocks beside it
-void (*g_hostHeapParts)(uint32_t* arena, uint32_t* inUse, uint32_t* big) = 0;
+void (*g_hostHeapParts)(uint32_t* arena, uint32_t* inUse, uint32_t* big, uint32_t* fallbacks,
+                        uint32_t* fallbackBytes) = 0;
 uint64_t al_sfx_bytes();                           // shims_al.cpp
 // the console's emergency reserve (host_xsdk.cpp): given to an allocation that finds no memory, taken again at the GL
 // layer's safe points (gl_vk.cpp check_free_memory), the times it was given
@@ -556,7 +557,9 @@ static void log_slow_frame(double game, double present) {
     static uint32_t lastAnm2 = 0, lastSpawn = 0;
     uint32_t anm2 = anm2_total(), spawn = spawn_total();
     static double slowMs = getenv("ISAAC360_SLOW_MS") ? atof(getenv("ISAAC360_SLOW_MS")) : 50.0;
-    if (profiling) recomp_profile_frame(game + present > slowMs && g_frames > 3);
+    // ISAAC360_PROFILE_START=1: the samples of the first frames too (the start-up's loads), dumped at frame 3
+    static const bool profileStart = getenv("ISAAC360_PROFILE_START") != 0;
+    if (profiling) recomp_profile_frame((game + present > slowMs && g_frames > 3) || (profileStart && g_frames < 3));
     if (game + present > slowMs && g_frames > 3 && g_times.slowLogged < 12) {
         ++g_times.slowLogged;
         recomp_log("slow frame %u: game %.1f ms, present %.1f; read %llu KB (%llu KB from the drive in %.1f ms), %u images "
@@ -791,17 +794,27 @@ static void present_and_log() {
         recomp_log("frame %u at %.1f s, heap %u MB, images %u MB (+%u MB packed)%s%s%s", g_frames, t,
                    guest_heap_used() >> 20, (unsigned)(gl_vk_image_bytes() >> 20), (unsigned)(gl_vk_packed_bytes() >> 20),
                    free, counts, mem);
+        // the time before the first frame: the runtime's start-up and the game's, after the XEX was loaded
+        if (g_frames == 1) recomp_log("start-up: the first frame %.1f s after the program started", recomp_seconds_running());
+        // ISAAC360_PROFILE_START=1: the start-up's samples (frames 1-3: the game's first loads) on their own
+        static const bool profileStart = getenv("ISAAC360_PROFILE") && getenv("ISAAC360_PROFILE_START");
+        if (profileStart && g_frames == 3) {
+            recomp_log("profile: the start-up's frames 1-3 (%.1f s after the program started) follow",
+                       recomp_seconds_running());
+            recomp_profile_dump(log_line);
+        }
         // where the host heap goes: newlib's arena (it never shrinks) against what is in use in it, the big blocks;
         // the GL layer's compressed and raw pixels, the reload pool's images, the sound effects' samples
-        if (g_hostHeapParts && g_frames % 600 == 0) {
-            uint32_t arena = 0, inUse = 0, big = 0;
-            g_hostHeapParts(&arena, &inUse, &big);
+        if (g_hostHeapParts && (g_frames == 3 || g_frames % 600 == 0)) {
+            uint32_t arena = 0, inUse = 0, big = 0, fallbacks = 0, fallbackBytes = 0;
+            g_hostHeapParts(&arena, &inUse, &big, &fallbacks, &fallbackBytes);
             uint64_t lz = 0, raw = 0, queue = 0, pool = 0;
             gl_vk_memory_parts(&lz, &raw, &queue, &pool);
-            recomp_log("memory parts: host heap = newlib's %u MB (%u in use) + big blocks %u MB; textures' compressed "
-                       "pixels %u MB, raw kept %u, packer queue %u; reload pool images %u MB; sound effects %u MB",
-                       arena >> 20, inUse >> 20, big >> 20, (unsigned)(lz >> 20), (unsigned)(raw >> 20),
-                       (unsigned)(queue >> 20), (unsigned)(pool >> 20), (unsigned)(al_sfx_bytes() >> 20));
+            recomp_log("memory parts: host heap = newlib's %u MB (%u in use) + big blocks %u MB (%u big requests, %u MB, "
+                       "went to newlib so far); textures' compressed pixels %u MB, raw kept %u, packer queue %u; reload "
+                       "pool images %u MB; sound effects %u MB", arena >> 20, inUse >> 20, big >> 20, fallbacks,
+                       fallbackBytes >> 20, (unsigned)(lz >> 20), (unsigned)(raw >> 20), (unsigned)(queue >> 20),
+                       (unsigned)(pool >> 20), (unsigned)(al_sfx_bytes() >> 20));
         }
         static bool traceReads = getenv("ISAAC360_TRACE_READS") != 0;
         if (traceReads) vf_dump_readers(log_line);

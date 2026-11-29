@@ -16,7 +16,7 @@ const uint32_t kAnm2Total = 0, kSpawnTotal = 0;
 const uint32_t kStreamVtable = 0xba05bc, kArchiveSeek = 0xa694a0, kArchiveNextBlock = 0xa68cf0;
 const uint32_t kIsaacSeed = 0xaa93e0, kIsaacRound = 0xaa94a0, kIsaacXor = 0xa89d70, kTinfl = 0xa85710;
 // zlib's inflate and libpng's row unfiltering (hle_inflate.cpp, hle_png.cpp: their checks call the game's)
-const uint32_t kInflate = 0xaaf9d0, kPngFilterRow = 0xab2d80;
+const uint32_t kInflate = 0xaaf9d0, kPngFilterRow = 0xab2d80, kPremultiply = 0xa663c0;
 // stb_vorbis: vorbis_pump_first_frame (hle_vorbis.cpp)
 const uint32_t kVorbisPumpFirstFrame = 0xaa50a0;
 // the engine's lock object (KAGE::Mutex): its vtable (shims_kernel32.cpp's lock and reference count hooks)

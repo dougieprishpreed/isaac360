@@ -39,64 +39,13 @@ uint32_t g_budgetBlocks = 0;
 std::atomic<uint32_t> g_cachedBlocks(0);             // all readers' (the frame log's memory line)
 std::atomic<uint32_t> g_readTick(0);                 // vf_trim's clock: one tick a call
 
-// The blocks' storage, four to a 64 KB slab, which malloc takes from the kernel's pages on the console (big_alloc.c:
-// 64 KB and up) and gives back whole once its four are free. As newlib allocations of their own the read cache's
-// blocks (9-10 MB through the start-up and the menu, trimmed to none in play) left newlib's arena that large, and it
-// never shrinks: console boot 40, newlib's arena 37 MB with 17-20 in use, for good.
-enum { SLAB_BLOCKS = 4, SLAB_FULL = (1 << SLAB_BLOCKS) - 1 };
-struct Slab {
-    uint8_t* base;
-    unsigned used;                                   // a bit a block
-};
-std::mutex g_slabLock;
-std::vector<Slab*> g_openSlabs;                      // slabs with a free block
-
-// a block's storage (and its slab), or 0 with no memory for one
-uint8_t* block_alloc(Slab** slab) {
-    std::lock_guard<std::mutex> l(g_slabLock);
-    if (g_openSlabs.empty()) {
-        uint8_t* base = (uint8_t*)malloc((size_t)BLOCK * SLAB_BLOCKS);
-        if (!base) return 0;
-        Slab* s = new Slab;
-        s->base = base;
-        s->used = 0;
-        g_openSlabs.push_back(s);
-    }
-    Slab* s = g_openSlabs.back();
-    unsigned i = 0;
-    while (s->used & (1u << i)) ++i;
-    s->used |= 1u << i;
-    if (s->used == SLAB_FULL) g_openSlabs.pop_back();
-    *slab = s;
-    return s->base + (size_t)i * BLOCK;
-}
-
-void block_free(Slab* s, uint8_t* p) {
-    if (!s) return;
-    std::lock_guard<std::mutex> l(g_slabLock);
-    const bool wasFull = s->used == SLAB_FULL;
-    s->used &= ~(1u << (unsigned)((p - s->base) / BLOCK));
-    if (s->used) {
-        if (wasFull) g_openSlabs.push_back(s);
-        return;
-    }
-    if (!wasFull)
-        for (size_t i = 0; i < g_openSlabs.size(); ++i)
-            if (g_openSlabs[i] == s) {
-                g_openSlabs[i] = g_openSlabs.back();
-                g_openSlabs.pop_back();
-                break;
-            }
-    free(s->base);
-    delete s;
-}
-
+// (Console boot 41 tried them four to a 64 KB slab from the kernel's pages: newlib's arena grew from 37 to 60 MB and
+// the big blocks fell 7 MB, the slabs' hundreds of kernel allocations at start-up apparently leaving later big blocks
+// to newlib; back to newlib vectors, with big_alloc's fallbacks counted in the memory parts line.)
 struct Block {
     int64_t index;
     uint32_t used;                                   // g_readTick when last read
-    uint8_t* data;                                   // BLOCK bytes of a slab
-    uint32_t len;                                    // the bytes it holds (the file's last block: fewer)
-    Slab* slab;
+    std::vector<uint8_t> data;
 };
 
 // one per game data file, kept open for the run; blocks of BLOCK bytes, least recently used dropped
@@ -136,33 +85,23 @@ struct Reader {
         return 0;
     }
 
-    // a block for index at the front (the oldest one's storage once the reader holds its share, or with no memory for
-    // another); 0 with none
-    Block* fresh(int64_t index) {
+    // a block for index at the front (the oldest one's storage once the reader holds its share)
+    Block& fresh(int64_t index) {
         if (g_cacheBlocks < 0)
             g_cacheBlocks = getenv("ISAAC360_READ_CACHE") ? atoi(getenv("ISAAC360_READ_CACHE")) : (4 << 20) / BLOCK;
-        Slab* slab = 0;
-        uint8_t* data = blocks.size() >= (size_t)(g_cacheBlocks < 1 ? 1 : g_cacheBlocks) ? 0 : block_alloc(&slab);
-        if (data) {
-            Block b;
-            b.data = data;
-            b.slab = slab;
-            b.len = 0;
-            blocks.push_front(b);
-            ++g_cachedBlocks;
-        } else if (!blocks.empty()) {
+        if (blocks.size() >= (size_t)(g_cacheBlocks < 1 ? 1 : g_cacheBlocks)) {
             blocks.splice(blocks.begin(), blocks, --blocks.end());
         } else {
-            return 0;
+            blocks.push_front(Block());
+            ++g_cachedBlocks;
         }
         blocks.front().index = index;
         blocks.front().used = g_readTick;
-        return &blocks.front();
+        return blocks.front();
     }
 
-    // the block at index, read from the drive if it isn't held; 0 with no memory to hold it
-    const Block* block(int64_t index) {
-        if (Block* b = find(index)) return b;
+    const std::vector<uint8_t>& block(int64_t index) {
+        if (Block* b = find(index)) return b->data;
         // read on through what follows blocks just read, in one request: as many blocks as it follows
         int64_t count = 1, last = (size - 1) / BLOCK, before = 0;
         while (before < AHEAD && index - before > 0 && find(index - before - 1)) ++before;
@@ -173,14 +112,12 @@ struct Reader {
         std::vector<uint8_t> run(want);
         run.resize(raw_read(off, want ? &run[0] : 0, want));
         for (int64_t k = count - 1; k >= 0; --k) {      // the asked-for block ends up in front
-            Block* b = fresh(index + k);
-            if (!b) return 0;
+            Block& b = fresh(index + k);
             size_t from = (size_t)(k * BLOCK);
             size_t len = from >= run.size() ? 0 : run.size() - from < (size_t)BLOCK ? run.size() - from : (size_t)BLOCK;
-            if (len) memcpy(b->data, &run[from], len);
-            b->len = (uint32_t)len;
+            b.data.assign(run.begin() + (long)(from < run.size() ? from : run.size()), run.begin() + (long)(from + len));
         }
-        return &blocks.front();
+        return blocks.front().data;
     }
 
     size_t read(int64_t off, uint8_t* out, size_t n) {
@@ -194,16 +131,12 @@ struct Reader {
         size_t done = 0;
         while (done < n) {
             int64_t index = (off + (int64_t)done) / BLOCK;
-            const Block* b = block(index);
-            if (!b) {                                   // no memory to hold blocks: the rest straight from the drive
-                done += raw_read(off + (int64_t)done, out + done, n - done);
-                break;
-            }
+            const std::vector<uint8_t>& b = block(index);
             size_t in = (size_t)(off + (int64_t)done - index * BLOCK);
-            if (in >= b->len) break;
-            size_t take = b->len - in;
+            if (in >= b.size()) break;
+            size_t take = b.size() - in;
             if (take > n - done) take = n - done;
-            memcpy(out + done, b->data + in, take);
+            memcpy(out + done, &b[in], take);
             done += take;
         }
         return done;
@@ -446,7 +379,6 @@ void vf_trim(uint32_t idleCalls) {
             Reader* r = it->second;
             std::lock_guard<std::mutex> rl(r->lock);
             while (!r->blocks.empty() && now - r->blocks.back().used > idleCalls) {
-                block_free(r->blocks.back().slab, r->blocks.back().data);
                 r->blocks.pop_back();
                 --g_cachedBlocks;
             }
@@ -458,7 +390,6 @@ void vf_trim(uint32_t idleCalls) {
         if (!oldest || g_cachedBlocks <= g_budgetBlocks) break;
         std::lock_guard<std::mutex> rl(oldest->lock);
         if (!oldest->blocks.empty()) {
-            block_free(oldest->blocks.back().slab, oldest->blocks.back().data);
             oldest->blocks.pop_back();
             --g_cachedBlocks;
         }
