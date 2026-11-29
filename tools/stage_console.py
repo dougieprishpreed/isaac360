@@ -17,8 +17,9 @@ everything), and the game's runtime DLLs rebased (tools/recomp/rebase.py). Layou
 
 --ending-test adds tools/ending_test.lua (the player takes no damage) and --effects-test tools/effects_test.lua (each
 new run starts with a tour of the screen effects), --room-test tools/room_test.lua (a new run on Hard visits the
-Depths' room 420 three times: as it is, without its Nulls, without its fireplaces too; then a large room of Downpour
-and one of Dross) to an overlay copy of the game's resources/scripts/main.lua in save/overlay; staging without any
+Depths' room 420 three times: as it is, without its Nulls, without its fireplaces too; then large rooms of Downpour,
+Dross, the Burning Basement and the Flooded Caves, and a room of Gapers with a pill's bloom, Mama Mega!, Retro Vision
+and Wavy Cap) to an overlay copy of the game's resources/scripts/main.lua in save/overlay; staging without any
 removes that copy.
 Players get the same folder from tools/convert/360convert.py (360convert.exe) and their own default.xex.
 
@@ -97,8 +98,8 @@ def main():
     ap.add_argument('--effects-test', action='store_true',
                     help='each new run starts with a tour of the screen effects (tools/effects_test.lua)')
     ap.add_argument('--room-test', action='store_true',
-                    help="a new run on Hard visits the Depths' room 420 three times, then a Downpour and a Dross "
-                         "room (tools/room_test.lua)")
+                    help="a new run on Hard visits busy rooms with and without effects, ~3 minutes "
+                         "(tools/room_test.lua)")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     count, copied, total = stage_game(args.out)
