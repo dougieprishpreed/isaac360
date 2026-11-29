@@ -4,6 +4,7 @@
 #include "guest_lock.h"
 #include "vfile.h"
 #include <algorithm>
+#include <chrono>
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
@@ -37,7 +38,26 @@ VFile* host_file(uint32_t g) {
 
 std::string host_path(const std::string& p) { return recomp_host_path(p); }
 
+// The start-up's file calls until the third frame (crt_start_files, shims_gl.cpp's "start-up files" line): console
+// boot 42's game log put its archive load at 2.5 s against the PC's 0.25 (~141,000 four-byte table reads), and the
+// start-up's profile 13% in fread. Main thread only; the clock read twice a call.
+typedef std::chrono::steady_clock StartClock;
+bool g_startFiles = true;
+uint64_t g_startFreads = 0, g_startFopens = 0;
+double g_startFreadMs = 0, g_startFopenMs = 0;
+
+void s_fopen_body(X86* c);
 void s_fopen(X86* c) {
+    if (!g_startFiles || guest_thread(c)->id != g_lockMainId) {
+        s_fopen_body(c);
+        return;
+    }
+    StartClock::time_point t0 = StartClock::now();
+    s_fopen_body(c);
+    ++g_startFopens;
+    g_startFopenMs += std::chrono::duration<double, std::milli>(StartClock::now() - t0).count();
+}
+void s_fopen_body(X86* c) {
     std::string path = guest_str(ARG(c, 0)), mode = guest_str(ARG(c, 1));
     bool write = mode.find_first_of("wa+") != std::string::npos;
     // the game's data (resources/, chiefly the archives it reopens per entry) is read through shared readers
@@ -86,9 +106,16 @@ inline void main_chores(X86* c) {
     if (g_mainChores.load(std::memory_order_relaxed) && guest_thread(c)->id == g_lockMainId) guest_lock_serve();
 }
 void s_fread(X86* c) {
+    const bool timed = g_startFiles && guest_thread(c)->id == g_lockMainId;
+    StartClock::time_point t0;
+    if (timed) t0 = StartClock::now();
     main_chores(c);
     VFile* f = host_file(ARG(c, 3));
     uint32_t n = f ? (uint32_t)vf_read(f, G(ARG(c, 0)), ARG(c, 1), ARG(c, 2)) : 0;
+    if (timed) {
+        ++g_startFreads;
+        g_startFreadMs += std::chrono::duration<double, std::milli>(StartClock::now() - t0).count();
+    }
     RET_CDECL(c, n);
 }
 void s_fwrite(X86* c) {
@@ -897,4 +924,11 @@ void heap_profile_dump() {
         fprintf(f, "%9llu KB  %s\n", (unsigned long long)(rows[i].first >> 10), rows[i].second.c_str());
     fclose(f);
     recomp_log("heap profile written");
+}
+
+// "start-up files": the main thread's freads and fopens so far with the host time in them, then counting stops
+void crt_start_files(char* out, size_t size) {
+    g_startFiles = false;
+    snprintf(out, size, "%llu freads (%.0f ms in them), %llu fopens (%.0f ms)", (unsigned long long)g_startFreads,
+             g_startFreadMs, (unsigned long long)g_startFopens, g_startFopenMs);
 }

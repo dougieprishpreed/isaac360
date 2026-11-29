@@ -480,7 +480,29 @@ void main(void)
 }
 
 
+# Twins chosen by a uniform: water_v2 (the water of Downpour and Dross) adds the current's two wave terms only where
+# CurrentDir is not zero, but xost needs that block computed always (REWRITES), ~16 of the shader's ~40 transcendentals
+# a pixel, 5.1 ms of the console's GPU frame for the whole picture (boot 34). Its twin (label#plain) is the game's
+# shader without the block, the rest rewritten as the program is; gl_vk.cpp draws with it where CurrentDir's push
+# constant is +-0 in both lanes, which is the source's own test.
+CALM_VARIANTS = {
+    'resources/shaders/water_v2': re.compile(
+        r'if\s*\(\s*(CurrentDir0?)\.x\s*!=\s*0\.0\s*\|\|\s*\1\.y\s*!=\s*0\.0\s*\)\s*\{[^{}]*\}'),
+}
+
+
 def rewrite(label, stage_src):
+    if label.endswith('#plain') and label[:-6] in CALM_VARIANTS:
+        base = label[:-6]
+        stage_src, n = CALM_VARIANTS[base].subn('', stage_src)
+        if n != 1:
+            raise SystemExit('calm twin of %s: its current block matched %d times' % (base, n))
+        for name, pattern, repl in REWRITES:            # the program's own rewrites, the current's gone with it
+            if name == base:
+                stage_src, n = pattern.subn(repl, stage_src)
+                if n > 1:
+                    raise SystemExit('rewrite for %s matched %d times' % (label, n))
+        return stage_src
     if label in REPLACE:
         out = REPLACE[label]
         # Repentance+'s hq4x.fs reads ScreenSizePow2 as a uniform (v1.7.5's hq4x.vs passed it on from an attribute,
@@ -644,8 +666,8 @@ def main():
             f = blob(compile_spv(fglsl, 'frag', tmp, tag), 'frag')
             rows.append((label, fnv64(vs), fnv64(fs), v, f, meta))
             print('%-40s vs %5d words, fs %5d words  %s' % (label, len(blobs[v]), len(blobs[f]), meta['attribs']))
-            if label in PLAIN_VARIANTS:                 # its plain twin: label#plain, never linked by the game
-                plain = PLAIN_VARIANTS[label]
+            if label in PLAIN_VARIANTS or label in CALM_VARIANTS:   # its twin: label#plain, never linked by the game
+                plain = PLAIN_VARIANTS[label] if label in PLAIN_VARIANTS else fs.decode('latin-1')
                 vglsl, fglsl, pmeta = program(vs.decode('latin-1'), plain, label + '#plain')
                 if pmeta != meta:
                     # Repentance+'s coloroffset takes its effects as uniforms of its fragment stage (v1.7.5: per-
@@ -660,7 +682,10 @@ def main():
                     continue
                 pv = blob(compile_spv(vglsl, 'vert', tmp, tag + 'p'), 'vert')
                 pf = blob(compile_spv(fglsl, 'frag', tmp, tag + 'p'), 'frag')
-                rows.append((label + '#plain', fnv64(vs), fnv64(plain.encode()), pv, pf, pmeta))
+                # a calm twin's text is the game's own: its row's hash must not be the program's (gl_vk.cpp links
+                # the last row whose hashes match the game's sources)
+                twinHash = fnv64(plain.encode()) if label in PLAIN_VARIANTS else fnv64(b'calm twin: ' + plain.encode())
+                rows.append((label + '#plain', fnv64(vs), twinHash, pv, pf, pmeta))
                 print('%-40s fs %5d words' % (label + '#plain', len(blobs[pf])))
         present = (blob(compile_spv(PRESENT_VS, 'vert', tmp, 'present'), 'vert'),
                    blob(compile_spv(PRESENT_FS, 'frag', tmp, 'present'), 'frag'),

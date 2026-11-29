@@ -22,7 +22,7 @@
 namespace {
 
 // plain counters: a lost increment between threads only blurs a diagnostic (64-bit atomics need libatomic on PPC32)
-volatile uint64_t g_opens = 0, g_bytes = 0, g_disk = 0;
+volatile uint64_t g_opens = 0, g_bytes = 0, g_disk = 0, g_diskReads = 0;
 double g_diskMs = 0;                                 // time in drive reads, all threads (the slow frame lines)
 
 // Blocks of 16 KB: a room's textures and animations are small entries spread over the archives. The console's USB
@@ -63,6 +63,7 @@ struct Reader {
 
     size_t raw_read(int64_t off, void* buf, size_t n) {
         g_disk += n;
+        ++g_diskReads;
         diskBytes += n;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
 #if defined(_WIN32)
@@ -124,6 +125,11 @@ struct Reader {
         if (off >= size) return 0;
         if ((int64_t)n > size - off) n = (size_t)(size - off);
         std::lock_guard<std::mutex> l(lock);
+        static int traceAll = getenv("ISAAC360_TRACE_ALLREADS") ? atoi(getenv("ISAAC360_TRACE_ALLREADS")) : 0;
+        if (traceAll > 0) {
+            --traceAll;
+            recomp_log("read %s +%lld %u", path.c_str(), (long long)off, (unsigned)n);
+        }
         gameBytes += n;
         ++reads;
         if (n >= 65536) ++bigReads;
@@ -365,6 +371,7 @@ void vf_dump_readers(void (*line)(const char*)) {
 
 uint32_t vf_cached_bytes() { return g_cachedBlocks * (uint32_t)BLOCK; }
 double vf_disk_ms() { return g_diskMs; }
+uint64_t vf_disk_reads() { return g_diskReads; }
 
 void vf_trim(uint32_t idleCalls) {
     uint32_t now = ++g_readTick;

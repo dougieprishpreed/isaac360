@@ -233,6 +233,9 @@ struct Program {
     // ClipPlane), and whether the twin is chosen by them
     int plainU[4];
     bool plainUniforms;
+    // a calm twin instead (shaders.py CALM_VARIANTS: water_v2 without its current's terms): CurrentDir's push constant
+    // offset, the twin chosen where both its lanes are +-0 (the source's own test); -1: none
+    int calmU;
 };
 
 struct VertexArray {
@@ -1785,6 +1788,7 @@ bool link(Program& p) {
     p.fsPlain = VK_NULL_HANDLE;
     for (int i = 0; i < 4; ++i) p.plainAt[i] = p.plainU[i] = -1;
     p.plainUniforms = false;
+    p.calmU = -1;
     static const bool plainOn = !getenv("ISAAC360_PLAIN_SPRITES") || atoi(getenv("ISAAC360_PLAIN_SPRITES")) != 0;
     std::string twin = std::string(p.desc->label) + "#plain";
     for (size_t i = 0; plainOn && i < sizeof(GLVK_PROGRAMS) / sizeof(GLVK_PROGRAMS[0]); ++i)
@@ -1807,7 +1811,9 @@ bool link(Program& p) {
                     if (p.uniforms[u].name == unames[n] && p.uniforms[u].bytes == ubytes[n]) p.plainU[n] = p.uniforms[u].offset;
                 uniformsAll = uniformsAll && p.plainU[n] >= 0;
             }
-            if (all || uniformsAll) p.fsPlain = make_module(GLVK_PROGRAMS[i].fs, GLVK_PROGRAMS[i].fsWords);
+            for (size_t u = 0; !all && !uniformsAll && u < p.uniforms.size(); ++u)
+                if (p.uniforms[u].name == "CurrentDir" && p.uniforms[u].bytes == 8) p.calmU = p.uniforms[u].offset;
+            if (all || uniformsAll || p.calmU >= 0) p.fsPlain = make_module(GLVK_PROGRAMS[i].fs, GLVK_PROGRAMS[i].fsWords);
             else log_once("gl_vk: %s's plain twin lacks its attributes", p.desc->label);
             p.plainUniforms = !all && uniformsAll;
         }
@@ -2768,6 +2774,12 @@ void draw(uint32_t mode, int count, uint32_t indexType, uint32_t indices, int fi
         plain = plain && UZ_(b[0]) && UZ_(b[1]) && UNP_(b[2]);
         #undef UZ_
         #undef UNP_
+    } else if (plain && p.calmU >= 0) {
+        uint32_t b[2];                                  // water_v2: calm where CurrentDir is +-0 in both lanes
+        memcpy(b, p.push + p.calmU, 8);
+        plain = ((b[0] | b[1]) & 0x7fffffffu) == 0;
+        if (plain) log_once("%s draws calm (CurrentDir 0) with its twin", p.desc->label);
+        else log_once("%s draws a current (CurrentDir not 0) with the whole shader", p.desc->label);
     }
     for (uint32_t v = 0; v < nverts; ++v) {
         for (size_t a = 0; a < p.attrs.size(); ++a) {
@@ -3851,6 +3863,7 @@ void vk_glCreateProgram(X86* c) {
     p.vs = p.fs = p.fsPlain = VK_NULL_HANDLE;
     for (int i = 0; i < 4; ++i) p.plainAt[i] = p.plainU[i] = -1;
     p.plainUniforms = false;
+    p.calmU = -1;
     RET_STD(c, 0, name);
 }
 void vk_glAttachShader(X86* c) {

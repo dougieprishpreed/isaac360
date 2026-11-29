@@ -13,12 +13,13 @@ everything), and the game's runtime DLLs rebased (tools/recomp/rebase.py). Layou
                          the environment, e.g. ISAAC360_SHOTS=600,1200 for screenshots beside the XEX)
 
     py -3 tools/stage_console.py [--xex build/console/recomp/default.xex] [--out build/console/isaac360]
-                                 [--ending-test] [--effects-test] [--camo-test]
+                                 [--ending-test] [--effects-test] [--room-test]
 
 --ending-test adds tools/ending_test.lua (the player takes no damage) and --effects-test tools/effects_test.lua (each
-new run starts with a tour of the screen effects), --camo-test tools/camo_test.lua (a new run on Hard visits one large
-room with plain and then camouflage enemies) to an overlay copy of the game's resources/scripts/main.lua in
-save/overlay; staging without any removes that copy.
+new run starts with a tour of the screen effects), --room-test tools/room_test.lua (a new run on Hard visits the
+Depths' room 420 three times: as it is, without its Nulls, without its fireplaces too; then a large room of Downpour
+and one of Dross) to an overlay copy of the game's resources/scripts/main.lua in save/overlay; staging without any
+removes that copy.
 Players get the same folder from tools/convert/360convert.py (360convert.exe) and their own default.xex.
 
 Copy the output folder to the console's drive and start default.xex from the dashboard of a console that runs
@@ -66,14 +67,15 @@ def stage_game(out):
     return len(files), copied, total
 
 
-TEST_MARKS = (b'-- isaac360 ending test', b'-- isaac360 effects test', b'-- isaac360 camouflage test')
+TEST_MARKS = (b'-- isaac360 ending test', b'-- isaac360 effects test', b'-- isaac360 camouflage test',
+              b'-- isaac360 room test')
 
 
-def stage_test_scripts(out, ending, effects, camo=False):
+def stage_test_scripts(out, ending, effects, room=False):
     """The test scripts asked for (tools/ending_test.lua, tools/effects_test.lua) on the game's main.lua in the save
     overlay (read before the game's own), or no overlay copy when neither is."""
     path = os.path.join(out, 'save', 'overlay', 'resources', 'scripts', 'main.lua')
-    scripts = [name for name, on in (('ending_test.lua', ending), ('effects_test.lua', effects), ('camo_test.lua', camo))
+    scripts = [name for name, on in (('ending_test.lua', ending), ('effects_test.lua', effects), ('room_test.lua', room))
                if on]
     if scripts:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -94,8 +96,9 @@ def main():
     ap.add_argument('--ending-test', action='store_true', help='the player takes no damage (tools/ending_test.lua)')
     ap.add_argument('--effects-test', action='store_true',
                     help='each new run starts with a tour of the screen effects (tools/effects_test.lua)')
-    ap.add_argument('--camo-test', action='store_true',
-                    help='a new run on Hard visits a large room with plain, then camouflage enemies (tools/camo_test.lua)')
+    ap.add_argument('--room-test', action='store_true',
+                    help="a new run on Hard visits the Depths' room 420 three times, then a Downpour and a Dross "
+                         "room (tools/room_test.lua)")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     count, copied, total = stage_game(args.out)
@@ -114,7 +117,7 @@ def main():
     if os.path.isdir(licenses):
         shutil.copytree(licenses, os.path.join(args.out, 'licenses'), dirs_exist_ok=True)
     os.makedirs(os.path.join(args.out, 'save'), exist_ok=True)
-    stage_test_scripts(args.out, args.ending_test, args.effects_test, args.camo_test)
+    stage_test_scripts(args.out, args.ending_test, args.effects_test, args.room_test)
     args_file = os.path.join(args.out, 'isaac360_args.txt')
     if not os.path.isfile(args_file):
         with open(args_file, 'w', newline='\r\n') as f:

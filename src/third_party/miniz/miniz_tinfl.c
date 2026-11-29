@@ -543,8 +543,38 @@ tinfl_status tinfl_decompress(tinfl_decompressor *r, const mz_uint8 *pIn_buf_nex
                     }
                     continue;
                 }
+#if !defined(ISAAC360_TINFL_BYTE_LOOP)
+                /* isaac360: the Xenon stalls ~16 ns on a load of a byte stored a moment before (load-hit-store), and
+                   the byte loop below paid it on every byte of a match overlapping its own output (a run: dist 1 to 4,
+                   up to 258 bytes; ~70 MB/s on the console). A match that overlaps repeats the dist bytes before it,
+                   so those are read again in turn instead of the bytes just written; a run of one byte is a memset;
+                   any other match moves bytes written before it began (memmove: a source wrapped round the window
+                   may lie just ahead). The output is the same. Here the source never wraps (checked above), so a
+                   match longer than its distance has its source right before it. */
+                if (dist == 1)
+                {
+                    TINFL_MEMSET(pOut_buf_cur, pSrc[0], counter);
+                    pOut_buf_cur += counter;
+                }
+                else if (dist < counter)
+                {
+                    mz_uint32 k = 0;
+                    do
+                    {
+                        *pOut_buf_cur++ = pSrc[k];
+                        if (++k == dist)
+                            k = 0;
+                    } while (--counter);
+                }
+                else
+                {
+                    memmove(pOut_buf_cur, pSrc, counter);
+                    pOut_buf_cur += counter;
+                }
+                continue;
+#else
 #if MINIZ_USE_UNALIGNED_LOADS_AND_STORES
-                else if ((counter >= 9) && (counter <= dist))
+                if ((counter >= 9) && (counter <= dist))
                 {
                     const mz_uint8 *pSrc_end = pSrc + (counter & ~7);
                     do
@@ -586,6 +616,7 @@ tinfl_status tinfl_decompress(tinfl_decompressor *r, const mz_uint8 *pIn_buf_nex
                         pOut_buf_cur[1] = pSrc[1];
                     pOut_buf_cur += counter;
                 }
+#endif
             }
         }
     } while (!(r->m_final & 1));

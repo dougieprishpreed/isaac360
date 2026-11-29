@@ -14,7 +14,49 @@ int g_check = -1;
 bool g_inCheck = false;                                 // the check's own call to the game's function (main thread)
 uint64_t g_rows = 0, g_differ = 0;
 
+// Paeth's predictor without branches: the console's in-order CPU paid a mispredicted branch on most bytes. Masks from
+// sign bits (an arithmetic shift of a negative int on both compilers) pick the predictor as the branches did.
+static inline int paeth(int a, int b, int cc) {
+    int pa = b - cc, pb = a - cc, pc = pa + pb;
+    int sa = pa >> 31, sb = pb >> 31, sc = pc >> 31;
+    pa = (pa ^ sa) - sa;
+    pb = (pb ^ sb) - sb;
+    pc = (pc ^ sc) - sc;
+    int useA = ~((pb - pa) >> 31) & ~((pc - pa) >> 31);   // pa <= pb && pa <= pc
+    int useB = ~useA & ~((pc - pb) >> 31);                 // else pb <= pc
+    return (a & useA) | (b & useB) | (cc & ~(useA | useB));
+}
+
+// RGBA rows (all but a few of the game's images): the pixel to the left (and the one above it) carried in registers.
+// The byte loops below read r[i - bpp], a byte stored a moment before, and the Xenon stalls ~16 ns on each such load
+// (load-hit-store): ~70 MB/s, 15% of the console's start-up (224 MB of images). The arithmetic is the same.
+bool unfilter4(uint8_t* r, const uint8_t* p, uint32_t n, uint32_t filter) {
+    if (n < 4 || (n & 3) || (filter != 1 && filter != 3 && filter != 4)) return false;   // None and Up: no carry
+    int a0 = 0, a1 = 0, a2 = 0, a3 = 0;                 // the pixel to the left, as written
+    int c0 = 0, c1 = 0, c2 = 0, c3 = 0;                 // the one above that
+    for (uint32_t i = 0; i < n; i += 4) {
+        int x0 = r[i], x1 = r[i + 1], x2 = r[i + 2], x3 = r[i + 3];
+        int b0 = p[i], b1 = p[i + 1], b2 = p[i + 2], b3 = p[i + 3];
+        switch (filter) {
+        case 1:                                         // Sub
+            x0 += a0, x1 += a1, x2 += a2, x3 += a3;
+            break;
+        case 3:                                         // Average
+            x0 += (a0 + b0) >> 1, x1 += (a1 + b1) >> 1, x2 += (a2 + b2) >> 1, x3 += (a3 + b3) >> 1;
+            break;
+        default:                                        // Paeth (the first pixel: a = c = 0, so b)
+            x0 += paeth(a0, b0, c0), x1 += paeth(a1, b1, c1), x2 += paeth(a2, b2, c2), x3 += paeth(a3, b3, c3);
+            c0 = b0, c1 = b1, c2 = b2, c3 = b3;
+            break;
+        }
+        a0 = x0 & 0xff, a1 = x1 & 0xff, a2 = x2 & 0xff, a3 = x3 & 0xff;
+        r[i] = (uint8_t)a0, r[i + 1] = (uint8_t)a1, r[i + 2] = (uint8_t)a2, r[i + 3] = (uint8_t)a3;
+    }
+    return true;
+}
+
 void unfilter(uint8_t* r, const uint8_t* p, uint32_t n, uint32_t bpp, uint32_t filter) {
+    if (bpp == 4 && unfilter4(r, p, n, filter)) return;
     switch (filter) {
     case 1:                                             // Sub
         for (uint32_t i = bpp; i < n; ++i) r[i] = (uint8_t)(r[i] + r[i - bpp]);
@@ -27,21 +69,8 @@ void unfilter(uint8_t* r, const uint8_t* p, uint32_t n, uint32_t bpp, uint32_t f
         for (uint32_t i = bpp; i < n; ++i) r[i] = (uint8_t)(r[i] + ((r[i - bpp] + p[i]) >> 1));
         break;
     case 4:                                             // Paeth
-        // without branches: the console's in-order CPU paid a mispredicted branch on most bytes. Masks from sign
-        // bits (an arithmetic shift of a negative int on both compilers) pick the predictor as the branches did.
         for (uint32_t i = 0; i < bpp; ++i) r[i] = (uint8_t)(r[i] + p[i]);
-        for (uint32_t i = bpp; i < n; ++i) {
-            int a = r[i - bpp], b = p[i], cc = p[i - bpp];
-            int pa = b - cc, pb = a - cc, pc = pa + pb;
-            int sa = pa >> 31, sb = pb >> 31, sc = pc >> 31;
-            pa = (pa ^ sa) - sa;
-            pb = (pb ^ sb) - sb;
-            pc = (pc ^ sc) - sc;
-            int useA = ~((pb - pa) >> 31) & ~((pc - pa) >> 31);   // pa <= pb && pa <= pc
-            int useB = ~useA & ~((pc - pb) >> 31);                 // else pb <= pc
-            int pred = (a & useA) | (b & useB) | (cc & ~(useA | useB));
-            r[i] = (uint8_t)(r[i] + pred);
-        }
+        for (uint32_t i = bpp; i < n; ++i) r[i] = (uint8_t)(r[i] + paeth(r[i - bpp], p[i], p[i - bpp]));
         break;
     }
 }

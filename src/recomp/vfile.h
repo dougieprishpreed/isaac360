@@ -39,6 +39,7 @@ void vf_stats(uint64_t* opens, uint64_t* bytes, uint64_t* disk);
 uint32_t vf_cached_bytes();
 // ms spent reading the drive so far (shared readers)
 double vf_disk_ms();
+uint64_t vf_disk_reads();             // the drive read requests the game data's readers made so far
 // called now and then (the end of every 60th frame): the least recently read blocks past the cache's budget go,
 // and blocks no read touched in the last idleCalls calls
 void vf_trim(uint32_t idleCalls);

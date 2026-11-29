@@ -3,6 +3,7 @@
 // a thunk: implemented ones run the GL state machine here (drawn through the shared Vulkan renderer), the rest
 // stop with their name the first time the game calls them, so the set grows with what the game really uses.
 #include "runtime.h"
+void crt_start_files(char* out, size_t size);  // shims_crt.cpp
 #include "game_addrs.h"
 #include "gl_vk.h"
 #include "guest_lock.h"
@@ -796,6 +797,15 @@ static void present_and_log() {
                    free, counts, mem);
         // the time before the first frame: the runtime's start-up and the game's, after the XEX was loaded
         if (g_frames == 1) recomp_log("start-up: the first frame %.1f s after the program started", recomp_seconds_running());
+        // the start-up's file work on the main thread (shims_crt.cpp) and the game data's drive reads (all threads)
+        if (g_frames == 3) {
+            char files[160];
+            crt_start_files(files, sizeof(files));
+            uint64_t opens = 0, bytes = 0, disk = 0;
+            vf_stats(&opens, &bytes, &disk);
+            recomp_log("start-up files: %s; the game data's drive reads %llu requests, %llu KB, %.0f ms", files,
+                       (unsigned long long)vf_disk_reads(), (unsigned long long)(disk >> 10), vf_disk_ms());
+        }
         // ISAAC360_PROFILE_START=1: the start-up's samples (frames 1-3: the game's first loads) on their own
         static const bool profileStart = getenv("ISAAC360_PROFILE") && getenv("ISAAC360_PROFILE_START");
         if (profileStart && g_frames == 3) {
