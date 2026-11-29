@@ -657,8 +657,9 @@ void s_access(X86* c) {
     RET_CDECL(c, recomp_host_exists(p, 0) ? 0 : (uint32_t)-1);
 }
 void s_remove(X86* c) {
-    vf_drain();
-    RET_CDECL(c, (uint32_t)remove(recomp_host_path(guest_str(ARG(c, 0)), true).c_str()));
+    std::string p = recomp_host_path(guest_str(ARG(c, 0)), true);
+    if (vf_writing(p)) vf_drain();      // its writes first (an exit's remove waited ~200 ms behind other files' saves)
+    RET_CDECL(c, (uint32_t)remove(p.c_str()));
 }
 void s_qsort(X86* c) {
     uint32_t base = ARG(c, 0), n = ARG(c, 1), size = ARG(c, 2), cmp = ARG(c, 3);

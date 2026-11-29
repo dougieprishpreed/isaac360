@@ -39,10 +39,64 @@ uint32_t g_budgetBlocks = 0;
 std::atomic<uint32_t> g_cachedBlocks(0);             // all readers' (the frame log's memory line)
 std::atomic<uint32_t> g_readTick(0);                 // vf_trim's clock: one tick a call
 
+// The blocks' storage, four to a 64 KB slab, which malloc takes from the kernel's pages on the console (big_alloc.c:
+// 64 KB and up) and gives back whole once its four are free. As newlib allocations of their own the read cache's
+// blocks (9-10 MB through the start-up and the menu, trimmed to none in play) left newlib's arena that large, and it
+// never shrinks: console boot 40, newlib's arena 37 MB with 17-20 in use, for good.
+enum { SLAB_BLOCKS = 4, SLAB_FULL = (1 << SLAB_BLOCKS) - 1 };
+struct Slab {
+    uint8_t* base;
+    unsigned used;                                   // a bit a block
+};
+std::mutex g_slabLock;
+std::vector<Slab*> g_openSlabs;                      // slabs with a free block
+
+// a block's storage (and its slab), or 0 with no memory for one
+uint8_t* block_alloc(Slab** slab) {
+    std::lock_guard<std::mutex> l(g_slabLock);
+    if (g_openSlabs.empty()) {
+        uint8_t* base = (uint8_t*)malloc((size_t)BLOCK * SLAB_BLOCKS);
+        if (!base) return 0;
+        Slab* s = new Slab;
+        s->base = base;
+        s->used = 0;
+        g_openSlabs.push_back(s);
+    }
+    Slab* s = g_openSlabs.back();
+    unsigned i = 0;
+    while (s->used & (1u << i)) ++i;
+    s->used |= 1u << i;
+    if (s->used == SLAB_FULL) g_openSlabs.pop_back();
+    *slab = s;
+    return s->base + (size_t)i * BLOCK;
+}
+
+void block_free(Slab* s, uint8_t* p) {
+    if (!s) return;
+    std::lock_guard<std::mutex> l(g_slabLock);
+    const bool wasFull = s->used == SLAB_FULL;
+    s->used &= ~(1u << (unsigned)((p - s->base) / BLOCK));
+    if (s->used) {
+        if (wasFull) g_openSlabs.push_back(s);
+        return;
+    }
+    if (!wasFull)
+        for (size_t i = 0; i < g_openSlabs.size(); ++i)
+            if (g_openSlabs[i] == s) {
+                g_openSlabs[i] = g_openSlabs.back();
+                g_openSlabs.pop_back();
+                break;
+            }
+    free(s->base);
+    delete s;
+}
+
 struct Block {
     int64_t index;
     uint32_t used;                                   // g_readTick when last read
-    std::vector<uint8_t> data;
+    uint8_t* data;                                   // BLOCK bytes of a slab
+    uint32_t len;                                    // the bytes it holds (the file's last block: fewer)
+    Slab* slab;
 };
 
 // one per game data file, kept open for the run; blocks of BLOCK bytes, least recently used dropped
@@ -82,23 +136,33 @@ struct Reader {
         return 0;
     }
 
-    // a block for index at the front (the oldest one's storage once the reader holds its share)
-    Block& fresh(int64_t index) {
+    // a block for index at the front (the oldest one's storage once the reader holds its share, or with no memory for
+    // another); 0 with none
+    Block* fresh(int64_t index) {
         if (g_cacheBlocks < 0)
             g_cacheBlocks = getenv("ISAAC360_READ_CACHE") ? atoi(getenv("ISAAC360_READ_CACHE")) : (4 << 20) / BLOCK;
-        if (blocks.size() >= (size_t)(g_cacheBlocks < 1 ? 1 : g_cacheBlocks)) {
+        Slab* slab = 0;
+        uint8_t* data = blocks.size() >= (size_t)(g_cacheBlocks < 1 ? 1 : g_cacheBlocks) ? 0 : block_alloc(&slab);
+        if (data) {
+            Block b;
+            b.data = data;
+            b.slab = slab;
+            b.len = 0;
+            blocks.push_front(b);
+            ++g_cachedBlocks;
+        } else if (!blocks.empty()) {
             blocks.splice(blocks.begin(), blocks, --blocks.end());
         } else {
-            blocks.push_front(Block());
-            ++g_cachedBlocks;
+            return 0;
         }
         blocks.front().index = index;
         blocks.front().used = g_readTick;
-        return blocks.front();
+        return &blocks.front();
     }
 
-    const std::vector<uint8_t>& block(int64_t index) {
-        if (Block* b = find(index)) return b->data;
+    // the block at index, read from the drive if it isn't held; 0 with no memory to hold it
+    const Block* block(int64_t index) {
+        if (Block* b = find(index)) return b;
         // read on through what follows blocks just read, in one request: as many blocks as it follows
         int64_t count = 1, last = (size - 1) / BLOCK, before = 0;
         while (before < AHEAD && index - before > 0 && find(index - before - 1)) ++before;
@@ -109,12 +173,14 @@ struct Reader {
         std::vector<uint8_t> run(want);
         run.resize(raw_read(off, want ? &run[0] : 0, want));
         for (int64_t k = count - 1; k >= 0; --k) {      // the asked-for block ends up in front
-            Block& b = fresh(index + k);
+            Block* b = fresh(index + k);
+            if (!b) return 0;
             size_t from = (size_t)(k * BLOCK);
             size_t len = from >= run.size() ? 0 : run.size() - from < (size_t)BLOCK ? run.size() - from : (size_t)BLOCK;
-            b.data.assign(run.begin() + (long)(from < run.size() ? from : run.size()), run.begin() + (long)(from + len));
+            if (len) memcpy(b->data, &run[from], len);
+            b->len = (uint32_t)len;
         }
-        return blocks.front().data;
+        return &blocks.front();
     }
 
     size_t read(int64_t off, uint8_t* out, size_t n) {
@@ -128,12 +194,16 @@ struct Reader {
         size_t done = 0;
         while (done < n) {
             int64_t index = (off + (int64_t)done) / BLOCK;
-            const std::vector<uint8_t>& b = block(index);
+            const Block* b = block(index);
+            if (!b) {                                   // no memory to hold blocks: the rest straight from the drive
+                done += raw_read(off + (int64_t)done, out + done, n - done);
+                break;
+            }
             size_t in = (size_t)(off + (int64_t)done - index * BLOCK);
-            if (in >= b.size()) break;
-            size_t take = b.size() - in;
+            if (in >= b->len) break;
+            size_t take = b->len - in;
             if (take > n - done) take = n - done;
-            memcpy(out + done, &b[in], take);
+            memcpy(out + done, b->data + in, take);
             done += take;
         }
         return done;
@@ -319,8 +389,20 @@ void queue_write(WriteOp::Kind kind, AsyncFile* a, const void* data, size_t byte
 }  // namespace
 
 void vf_drain() {
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> l(g_writeLock);
+    if (g_writes.empty() && !g_writerBusy) return;
     g_writeIdle.wait(l, [] { return g_writes.empty() && !g_writerBusy; });
+    // ISAAC360_TRACE_FILES=1: each wait for the writer of 5 ms or more, and the shim that waited
+    static const bool trace = getenv("ISAAC360_TRACE_FILES") != 0;
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (trace && ms >= 5.0) recomp_log("files: %s waited %.1f ms for the writer", current_thunk_name(), ms);
+}
+
+bool vf_writing(const std::string& hostPath) {
+    const std::string key = path_key(hostPath);
+    std::lock_guard<std::mutex> l(g_writeLock);
+    return g_pendingOps.count(key) != 0 || g_written.count(key) != 0;
 }
 
 struct VFile {
@@ -329,6 +411,7 @@ struct VFile {
     AsyncFile* a;                       // a file only written, through the writer thread, or
     std::shared_ptr<const std::vector<uint8_t> > mem;   // the bytes of a file the writer still holds (g_written)
     std::string path;                   // the host path it was opened with (empty for stdin/stdout/stderr)
+    std::string mode;                   // and its mode
     int64_t pos;
     bool eof, err;
     int unget;
@@ -363,6 +446,7 @@ void vf_trim(uint32_t idleCalls) {
             Reader* r = it->second;
             std::lock_guard<std::mutex> rl(r->lock);
             while (!r->blocks.empty() && now - r->blocks.back().used > idleCalls) {
+                block_free(r->blocks.back().slab, r->blocks.back().data);
                 r->blocks.pop_back();
                 --g_cachedBlocks;
             }
@@ -374,6 +458,7 @@ void vf_trim(uint32_t idleCalls) {
         if (!oldest || g_cachedBlocks <= g_budgetBlocks) break;
         std::lock_guard<std::mutex> rl(oldest->lock);
         if (!oldest->blocks.empty()) {
+            block_free(oldest->blocks.back().slab, oldest->blocks.back().data);
             oldest->blocks.pop_back();
             --g_cachedBlocks;
         }
@@ -411,6 +496,29 @@ static void served_read_back(VFile* v) {
                    (unsigned)v->mem->size());
 }
 
+// A plain file opened only to read (the saves, options.ini) is read whole if it is small, and the stream reads those
+// bytes: the game reads its saves with many seeks, and newlib's fseek on a read stream fills its buffer again at the
+// new position from the drive (console boot 40: with 64 KB buffers fseek was 35% of an exit's load, 4% at 1 KB).
+// One read in 64 KB requests instead. A larger file is read through newlib's FILE as before.
+enum { WHOLE_MAX = 1 << 20 };
+static void read_whole(VFile* v) {
+    setvbuf(v->f, 0, _IOFBF, 64 << 10);             // the drive's requests in 64 KB, not newlib's 1 KB
+    std::shared_ptr<std::vector<uint8_t> > data(new std::vector<uint8_t>());
+    uint8_t buf[16384];
+    for (size_t n; (n = fread(buf, 1, sizeof(buf), v->f)) > 0;) {
+        data->insert(data->end(), buf, buf + n);
+        if (data->size() > WHOLE_MAX) break;
+    }
+    if (data->size() > WHOLE_MAX || ferror(v->f)) {
+        fclose(v->f);                                // read on as a plain file, with newlib's own buffer
+        v->f = fopen(v->path.c_str(), v->mode.c_str());
+        return;
+    }
+    fclose(v->f);
+    v->f = 0;
+    v->mem = data;
+}
+
 VFile* vf_open(const std::string& hostPath, const std::string& mode, bool shared) {
     ++g_opens;
     VFile* v = new VFile;
@@ -423,6 +531,7 @@ VFile* vf_open(const std::string& hostPath, const std::string& mode, bool shared
     bool readOnlyBinary = mode.find('r') != std::string::npos && mode.find('b') != std::string::npos &&
                           mode.find('+') == std::string::npos;
     v->path = hostPath;
+    v->mode = mode;
     bool writeOnly = (mode.find('w') != std::string::npos || mode.find('a') != std::string::npos) &&
                      mode.find('+') == std::string::npos && mode.find('r') == std::string::npos;
     const std::string key = path_key(hostPath);
@@ -462,11 +571,18 @@ VFile* vf_open(const std::string& hostPath, const std::string& mode, bool shared
             served_read_back(v);
             return v;
         }
-        if (wait) vf_drain();           // it may read what the writer still holds
+        if (wait) {                     // it may read what the writer still holds
+            std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+            vf_drain();
+            static const bool trace = getenv("ISAAC360_TRACE_FILES") != 0;
+            if (trace)
+                recomp_log("files: %s (%s) waited %.1f ms for the writer", hostPath.c_str(), mode.c_str(),
+                           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
         v->f = fopen(hostPath.c_str(), mode.c_str());
-        if (v->f && readOnly) setvbuf(v->f, 0, _IOFBF, 64 << 10);   // the drive's requests in 64 KB, not newlib's 1 KB
+        if (v->f && readOnly) read_whole(v);
     }
-    if (!v->f && !v->r) {
+    if (!v->f && !v->r && !v->mem) {
         delete v;
         return 0;
     }

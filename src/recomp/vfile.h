@@ -30,6 +30,9 @@ const std::string& vf_path(VFile* f);     // the host path it was opened with
 // waits until the writer thread has done every queued open, write, flush and close (files only written go
 // through it): before anything looks at the files again
 void vf_drain();
+// whether the writer thread holds this file (operations queued, or it is open for writing): a remove, rename or
+// existence check of it waits for the writer (vf_drain) first, of any other file not
+bool vf_writing(const std::string& hostPath);
 // totals since start (the console's watchdog): opens, bytes the game read, bytes read from the drive
 void vf_stats(uint64_t* opens, uint64_t* bytes, uint64_t* disk);
 // the shared readers' cached blocks, in bytes

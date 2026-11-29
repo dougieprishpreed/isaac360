@@ -64,7 +64,7 @@ static void make_dirs(const std::string& path) {
 
 // a file or a folder (the game checks its save folders with GetFileAttributes and _access)
 bool recomp_host_exists(const std::string& path, bool* isDir) {
-    vf_drain();                         // a file the writer thread has yet to open is still to come
+    if (vf_writing(path)) vf_drain();   // a file the writer thread has yet to open is still to come
     std::string p = path;
     while (p.size() > 1 && p[p.size() - 1] == '/') p.erase(p.size() - 1);
     struct stat st;

@@ -193,13 +193,14 @@ void k_GetStartupInfoW(X86* c) {
     RET_STD(c, 1, 0);
 }
 void k_DeleteFileA(X86* c) {
-    vf_drain();
-    RET_STD(c, 1, remove(recomp_host_path(guest_str(ARG(c, 0)), true).c_str()) == 0 ? 1 : 0);
+    std::string p = recomp_host_path(guest_str(ARG(c, 0)), true);
+    if (vf_writing(p)) vf_drain();
+    RET_STD(c, 1, remove(p.c_str()) == 0 ? 1 : 0);
 }
 STDRET(k_RemoveDirectoryA, 1, 0)
 void k_MoveFileExA(X86* c) {
-    vf_drain();
     std::string from = recomp_host_path(guest_str(ARG(c, 0)), true), to = recomp_host_path(guest_str(ARG(c, 1)), true);
+    if (vf_writing(from) || vf_writing(to)) vf_drain();
     if (ARG(c, 2) & 1) remove(to.c_str());               // MOVEFILE_REPLACE_EXISTING
     RET_STD(c, 3, rename(from.c_str(), to.c_str()) == 0 ? 1 : 0);
 }
