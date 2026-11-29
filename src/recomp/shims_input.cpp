@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,7 @@ namespace {
 struct Seg { uint32_t first, last; HostPad pad; };
 std::vector<Seg> g_script;
 bool g_scriptParsed = false;
+std::mutex g_scriptLock;                            // pad_macro (a Lua print) against current_pad
 
 void key(char c, HostPad& p) {
     switch (c >= 'a' && c <= 'z' ? c - 32 : c) {
@@ -107,6 +109,7 @@ HostPad current_pad() {
         p = g_hostPadSource(0, &q) ? q : p;
     }
     apply_deadzone(p);
+    std::lock_guard<std::mutex> l(g_scriptLock);
     if (!g_script.empty()) {
         p.connected = true;
         uint32_t f = gl_frame_count();
@@ -207,4 +210,33 @@ void shims_input_register() {
     shim_register_dynamic("winmm.dll", "joyGetPos", joy_GetPos);
     shim_register_dynamic("winmm.dll", "joyGetPosEx", joy_GetPosEx);
     shim_register_dynamic("user32.dll", "SetProcessDPIAware", u_SetProcessDPIAware);
+}
+
+// A test script's presses (shims_crt.cpp: a Lua print "isaac360 pad: <steps>"): each step a key letter or several
+// (as ISAAC360_PAD's) and the frames to hold them, or w and frames to wait, from the next presented frame on, beside
+// the pad's own input. The game's Lua runs only in a run, so a script queues the whole way out to the menu and back
+// (pause, Exit, Continue) before it leaves; presented frames, not time, so a long load counts as one frame.
+void shims_pad_macro(const char* steps) {
+    current_pad();                                  // ISAAC360_PAD parsed first, so the macro adds to it
+    std::lock_guard<std::mutex> l(g_scriptLock);
+    uint32_t t = gl_frame_count() + 1;
+    for (const char* p = steps; *p;) {
+        while (*p == ' ') ++p;
+        if (!*p) break;
+        Seg g;
+        memset(&g.pad, 0, sizeof(g.pad));
+        bool wait = *p == 'w';
+        if (wait) ++p;
+        while (*p && !(*p >= '0' && *p <= '9') && *p != ' ') key(*p++, g.pad);
+        uint32_t n = (uint32_t)atoi(p);
+        while (*p >= '0' && *p <= '9') ++p;
+        if (!wait && n) {
+            g.first = t;
+            g.last = t + n;
+            g.pad.connected = true;
+            g_script.push_back(g);
+        }
+        t += n;
+    }
+    recomp_log("pad: a test script's presses from frame %u to %u: %s", gl_frame_count() + 1, t, steps);
 }

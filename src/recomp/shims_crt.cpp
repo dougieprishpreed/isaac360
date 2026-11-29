@@ -298,6 +298,9 @@ uint32_t vsprintf_common(X86* c, uint32_t buf, uint32_t count, uint32_t fmt, uin
     if (mark != std::string::npos) gl_audit_mark(s.c_str() + mark + 18);
     size_t probe = s.find("Lua Debug: looks: probe ");
     if (probe != std::string::npos) looks_probe(s.c_str() + probe + 24);
+    // a test script's pad presses (Lua "isaac360 pad: <steps>", shims_input.cpp): the way out to the menu and back
+    size_t padAt = s.find("Lua Debug: isaac360 pad: ");
+    if (padAt != std::string::npos) shims_pad_macro(s.c_str() + padAt + 25);
     if (s.find("Lua Debug: count: on") != std::string::npos) recomp_count_mark(true, count_line);
     if (s.find("Lua Debug: count: off") != std::string::npos) recomp_count_mark(false, count_line);
     if (buf && count) guest_write_str(buf, s, count);
