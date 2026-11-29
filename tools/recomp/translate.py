@@ -2092,7 +2092,7 @@ PRELUDE = '''#include "x86.h"
 #endif
 #define REGSF() uint32_t eax=c->r[0],edx=c->r[2],ebx=c->r[3],ebp=c->r[5],esi=c->r[6],edi=c->r[7];\\
     uint8_t cf=c->cf,pf=c->pf,af=c->af,zf=c->zf,sf=c->sf,of=c->of;(void)cf;(void)pf;(void)af;(void)zf;(void)sf;(void)of
-#define X86_RV(a, s) (((uint64_t)(uint32_t)(s) << 32) | (uint32_t)(a))
+#define X86_RV(a, s) (((uint64_t)(uint32_t)(s) << 32) | x86_zext32(a))
 #define X86_CRV(c) X86_RV((c)->r[0], (c)->r[4])
 '''
 

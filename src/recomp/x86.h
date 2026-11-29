@@ -59,6 +59,23 @@ extern uint32_t g_mem_size;
 #define X8(i) (i)
 #endif
 
+/* A translated function's 32-bit eax widened for its packed return (X86_RV, translate.py's PRELUDE). clang 22.1.8's
+ * x86-64 code took a value whose low byte had just been replaced (eax = (eax & 0xffffff00) | byte, a bool return)
+ * as zero-extended while its 64-bit register still held a callee's packed return in the upper half, and packed it
+ * with lea: the returned esp came back OR-ed with an older esp. F_a25200 (creating the save folders) returned esp
+ * 64 bytes off whenever bit 6 of the two differed, and the options writer F_924d10 (its frame 64-byte aligned)
+ * failed its stack check on a fresh profile: a main stack 32 or 48 bytes lower did it, as did the headerless small
+ * blocks of 2026-11-29, which moved it. A 32-bit mov is a real zero extension the compiler can't fold away. */
+#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64))
+static inline __attribute__((always_inline)) uint64_t x86_zext32(uint32_t a) {
+    uint64_t r;
+    __asm__("movl %k1, %k0" : "=r"(r) : "r"(a));
+    return r;
+}
+#else
+#define x86_zext32(a) ((uint64_t)(uint32_t)(a))
+#endif
+
 static inline uint8_t RD8(uint32_t a) { return g_mem[a]; }
 static inline uint16_t RD16(uint32_t a) { uint16_t v; memcpy(&v, g_mem + a, 2); return X86_BSWAP16(v); }
 static inline uint32_t RD32(uint32_t a) { uint32_t v; memcpy(&v, g_mem + a, 4); return X86_BSWAP32(v); }

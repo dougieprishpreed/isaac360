@@ -2265,7 +2265,10 @@ bool reclaim_images() {
 // pixels, the reload pool, half the image cache and the read cache's idle blocks go, and the images no draw of this
 // frame uses give their memory back (reclaim_images, the guest heap's free runs too); the reserve is taken again once
 // RESERVE_BACK is free.
-enum { LOW_FREE = 16 << 20, GARBAGE_NOW = 16 << 20, RESERVE_BACK = 32 << 20 };
+// RESERVE_BACK: the 8 MB reserve leaves LOW_FREE and some besides once taken. It was 32 MB, and console boot 44's
+// late floors held 12-28 MB free, so the reserve used at the 3rd and 4th Exits never came back and the 5th Exit's
+// load found none (out of host memory at frame 33600).
+enum { LOW_FREE = 16 << 20, GARBAGE_NOW = 16 << 20, RESERVE_BACK = 26 << 20 };
 uint64_t g_memProgress = 0;                         // bytes of textures given and images to be made (the checks' pace)
 uint64_t g_freeCheckedAt = 0;                       // g_memProgress at the last check
 uint32_t g_reserveUsesSeen = 0;                     // the reserve's uses this layer has answered

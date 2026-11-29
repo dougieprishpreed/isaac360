@@ -259,6 +259,19 @@ void guest_backtrace(X86* c) {
             ++shown;
         }
     }
+    // the frame chain (ebp, then each saved ebp): the return address of each frame, which the scan above misses past
+    // its 24 values (a stack check's failure is reported from deep below the frame whose check failed)
+    uint32_t bp = c->r[5];
+    std::string chain;
+    for (int i = 0; i < 12 && bp >= sp && bp + 8 <= end && !guest_page_given(bp); ++i) {
+        char b[24];
+        snprintf(b, sizeof(b), " %08x", RD32(bp + 4));
+        chain += b;
+        uint32_t next = RD32(bp);
+        if (next <= bp) break;
+        bp = next;
+    }
+    if (!chain.empty()) recomp_log("  frames (ebp chain):%s", chain.c_str());
 }
 
 // The host's memory gone (a C++ allocation failed): a line straight to the log, allocating nothing, then out to the
@@ -289,6 +302,7 @@ static void out_of_host_memory() {
     _exit(3);
 }
 
+void esp_trace_dump();                               // below (ISAAC360_ESP_TRACE)
 void recomp_fatal(X86* c, const char* fmt, ...) {
     char line[1024];
     va_list a;
@@ -301,6 +315,7 @@ void recomp_fatal(X86* c, const char* fmt, ...) {
                    c->r[3], c->r[4], c->r[5], c->r[6], c->r[7]);
         guest_backtrace(c);
     }
+    esp_trace_dump();
     recomp_log_drain();
     _exit(3);
 }
@@ -500,6 +515,136 @@ uint32_t carve(uint32_t total) {
 
 static GuestHeapStats g_heapStats;
 
+// Small blocks (256 bytes and less) without a header: each from a 64 KB slab of one size, its class kept per 64 KB of
+// guest memory (g_slabClass), each slab's blocks in use in a bitmap (a free of a block not in use is logged and left,
+// as the header's magic did). The game keeps ~850,000 blocks of 64 bytes or less (Repentance+'s room configs: a
+// stress run of 12 floors held 466,894 of ~16 bytes from one site), and the 16-byte header and the rounding doubled
+// them: 96.8 MB of blocks took 125 MB; console boot 44 ran out of memory at an Exit with the game's heap at 133 MB,
+// 14 floor types into the stress test. ISAAC360_HEAP_CHECK (the debug heap) keeps headers on every block. A fresh
+// profile's start-up failed on the PC with these slabs (a stack check in the options writer): not the slabs but
+// clang's miscompiled packed return (x86.h, x86_zext32), which the main stack, moved by the slabs, brought out.
+enum { kSlab = 64u << 10, kSlabMax = 256, kSlabClasses = kSlabMax / 16 };
+static uint32_t g_slabMax = kSlabMax;                        // ISAAC360_SLAB_MAX (guest_heap_checking)
+static std::vector<uint8_t> g_slabClass;                     // per 64 KB of guest memory: 0, or the class + 1
+static std::vector<uint64_t*> g_slabUsed;                    // per 64 KB: the slab's bitmap (one bit each 16 bytes)
+struct SlabClass {
+    uint32_t cur, end;                                       // the newest slab's untouched blocks
+    std::vector<uint32_t> free;
+};
+static SlabClass g_slabs[kSlabClasses];
+static uint32_t g_slabBytes = 0;                             // slabs made (the memory parts)
+
+// a free run back to the big free map, merged with its neighbours (the heap lock held)
+static void free_run(uint32_t at, uint32_t size) {
+    if (size < 32) return;                                   // a sliver: kept by nothing (at most once a slab)
+    std::map<uint32_t, uint32_t>::iterator next = g_freeBig.lower_bound(at);
+    if (next != g_freeBig.end() && next->first == at + size) {
+        size += next->second;
+        g_freeBig.erase(next);
+    }
+    std::map<uint32_t, uint32_t>::iterator prev = g_freeBig.lower_bound(at);
+    if (prev != g_freeBig.begin()) {
+        --prev;
+        if (prev->first + prev->second == at) {
+            prev->second += size;
+            return;
+        }
+    }
+    g_freeBig[at] = size;
+}
+
+// a new 64 KB slab, aligned (the heap lock held): from a free run that holds one (what a load or an Exit freed), else
+// from the heap's end with only the padding its alignment needs; what is left of the run or the padding goes back to
+// the free map. (Carving two slabs' worth each time and freeing the unused half left a 64 KB run behind every slab: a
+// PC stress run's heap top 193 MB against 184 without slabs, with 19 MB fewer bytes in use.)
+static uint32_t new_slab() {
+    if (g_slabClass.empty()) {
+        g_slabClass.assign(g_mem_size / kSlab + 1, 0);
+        g_slabUsed.assign(g_mem_size / kSlab + 1, (uint64_t*)0);
+    }
+    for (std::map<uint32_t, uint32_t>::iterator it = g_freeBig.begin(); it != g_freeBig.end(); ++it) {
+        const uint32_t at = it->first, n = it->second;
+        const uint32_t slab = (at + kSlab - 1) & ~(kSlab - 1);
+        if (slab < at || slab + kSlab > at + n) continue;
+        if (!recommit(slab, kSlab)) continue;               // its pages given back and the console has none for them
+        g_freeBig.erase(it);
+        free_run(at, slab - at);
+        free_run(slab + kSlab, at + n - (slab + kSlab));
+        g_slabBytes += kSlab;
+        return slab;
+    }
+    uint32_t total = ((kSlab - (g_heapTop & (kSlab - 1))) & (kSlab - 1)) + kSlab;
+    uint32_t at = carve(total);
+    if (at && ((at + kSlab - 1) & ~(kSlab - 1)) + kSlab > at + total) {   // carve stepped over a reserved range
+        free_run(at, total);
+        total = 2 * kSlab;
+        at = carve(total);
+    }
+    if (!at) return 0;
+    const uint32_t slab = (at + kSlab - 1) & ~(kSlab - 1);
+    free_run(at, slab - at);
+    free_run(slab + kSlab, at + total - (slab + kSlab));
+    g_slabBytes += kSlab;
+    return slab;
+}
+
+// a small block of class c (16 * (c + 1) bytes), or 0 (the heap lock held)
+static uint32_t slab_take(uint32_t c) {
+    SlabClass& sc = g_slabs[c];
+    const uint32_t size = 16 * (c + 1);
+    uint32_t p;
+    if (!sc.free.empty()) {
+        p = sc.free.back();
+        sc.free.pop_back();
+    } else {
+        if (sc.cur + size > sc.end) {
+            uint32_t slab = new_slab();
+            if (!slab) return 0;
+            g_slabClass[slab / kSlab] = (uint8_t)(c + 1);
+            g_slabUsed[slab / kSlab] = new uint64_t[kSlab / 16 / 64]();
+            sc.cur = slab;
+            sc.end = slab + kSlab - kSlab % size;
+        }
+        p = sc.cur;
+        sc.cur += size;
+    }
+    uint32_t bit = (p % kSlab) / 16;
+    g_slabUsed[p / kSlab][bit >> 6] |= 1ull << (bit & 63);
+    return p;
+}
+
+// a small block's class + 1, or 0 for a block with a header
+static inline uint32_t slab_class_of(uint32_t p) {
+    return !g_slabClass.empty() && p / kSlab < g_slabClass.size() ? g_slabClass[p / kSlab] : 0;
+}
+
+// a small block back (the heap lock held); false: not one in use
+static bool slab_give(uint32_t p, uint32_t cls) {
+    const uint32_t size = 16 * cls;
+    uint32_t off = p % kSlab, bit = off / 16;
+    uint64_t& word = g_slabUsed[p / kSlab][bit >> 6];
+    if (off % size || !(word & (1ull << (bit & 63)))) return false;
+    word &= ~(1ull << (bit & 63));
+    g_slabs[cls - 1].free.push_back(p);
+    return true;
+}
+
+static uint64_t g_slabUsedBytes = 0;                        // small blocks from slabs in use (the memory parts)
+
+void guest_heap_parts(GuestHeapParts* out) {
+    std::lock_guard<std::mutex> g(g_heapLock);
+    out->slabs = g_slabBytes;
+    out->slabUsed = g_slabUsedBytes;
+    out->smallFree = 0;
+    for (int i = 0; i < 129; ++i) out->smallFree += (uint64_t)g_bins[i].size() * (16u * i + 16);
+    for (int i = 0; i < kSlabClasses; ++i) out->smallFree += (uint64_t)g_slabs[i].free.size() * (16u * (i + 1));
+    out->runsFree = 0;
+    for (std::map<uint32_t, uint32_t>::const_iterator it = g_freeBig.begin(); it != g_freeBig.end(); ++it)
+        out->runsFree += it->second;
+    out->given = g_givenBytes;
+    out->top = g_heapTop - kGuestHeapLow;
+}
+
 void guest_heap_stats(GuestHeapStats* out) {
     std::lock_guard<std::mutex> g(g_heapLock);
     *out = g_heapStats;
@@ -560,7 +705,11 @@ static void release_held(uint32_t keep) {
 }
 
 bool guest_heap_checking() {
-    if (g_heapCheck < 0) g_heapCheck = getenv("ISAAC360_HEAP_CHECK") && atoi(getenv("ISAAC360_HEAP_CHECK")) ? 1 : 0;
+    if (g_heapCheck < 0) {
+        g_heapCheck = getenv("ISAAC360_HEAP_CHECK") && atoi(getenv("ISAAC360_HEAP_CHECK")) ? 1 : 0;
+        // ISAAC360_SLAB_MAX=N: blocks of N bytes and less from slabs (0: none, every block with its header, as before)
+        if (const char* m = getenv("ISAAC360_SLAB_MAX")) g_slabMax = std::min<uint32_t>((uint32_t)atoi(m), kSlabMax);
+    }
     return g_heapCheck != 0;
 }
 
@@ -603,6 +752,24 @@ uint32_t guest_malloc(uint32_t size) {
     guest_heap_checking();
     std::unique_lock<std::mutex> g(g_heapLock);
     ++g_heapStats.allocs;
+    if (need <= g_slabMax && !g_heapCheck) {                // a small block, from a slab of its size
+        const uint32_t c = need / 16 - 1;
+        uint32_t p = slab_take(c);
+        if (!p && g_memoryPressureHook) {
+            g.unlock();
+            bool freed = g_memoryPressureHook();
+            g.lock();
+            if (freed) p = slab_take(c);
+        }
+        if (!p && g_hostReserveRelease && g_hostReserveRelease()) p = slab_take(c);
+        if (!p) {
+            recomp_log("guest heap exhausted: %u bytes requested, %u in use", size, g_used);
+            return 0;
+        }
+        g_used += need;
+        g_slabUsedBytes += need;
+        return p;
+    }
     uint32_t total = need + (g_heapCheck ? 32 : 16);
     uint32_t block = take_block(need, total);
     if (!block && g_heapCheck && !g_held.empty()) {
@@ -642,7 +809,11 @@ uint32_t guest_malloc(uint32_t size) {
 }
 
 // the requested size under ISAAC360_HEAP_CHECK (its 0xFD bytes follow it), else the block's whole size
-uint32_t guest_block_size(uint32_t p) { return p ? RD32(p - 16 + (g_heapCheck ? 8 : 0)) : 0; }
+uint32_t guest_block_size(uint32_t p) {
+    if (!p) return 0;
+    if (uint32_t cls = slab_class_of(p)) return 16 * cls;
+    return RD32(p - 16 + (g_heapCheck ? 8 : 0));
+}
 uint32_t guest_heap_used() { return g_used; }
 
 // every 30 frames (shims_gl.cpp): the free-memory check of maybe_give_back
@@ -668,6 +839,15 @@ uint32_t guest_heap_top() { return g_heapTop; }
 void guest_free(uint32_t p) {
     if (!p) return;
     std::lock_guard<std::mutex> g(g_heapLock);
+    if (uint32_t cls = slab_class_of(p)) {              // a small block from a slab
+        if (slab_give(p, cls)) {
+            g_used -= 16 * cls;
+            g_slabUsedBytes -= 16 * cls;
+        } else {
+            recomp_log("guest free of a bad block %08x (a slab's, not in use)", p);
+        }
+        return;
+    }
     uint32_t block = p - 16;
     if (RD32(block + 4) != kMagic) {
         if (g_heapCheck && RD32(block + 4) == kFreed)
@@ -1069,6 +1249,64 @@ static const int kSampledThreads = 8;
 static X86* volatile g_sampleCpu[kSampledThreads];
 static const char* volatile g_sampleThunk[kSampledThreads];
 static const char* g_sampleName[kSampledThreads];
+// Import-call diagnostics, read once (call_thunk is hot: a function-local static's guard is a check each call).
+// ISAAC360_ESP_TRACE=1: the main thread's last kEspRing import calls, dumped at a FATAL or at the call numbered
+// ISAAC360_ESP_TRACE_AT, each with esp, ebp and its return address, to line two runs up where their stacks part.
+// ISAAC360_STACK_WATCH=<hex address>: a change of the 4 bytes there, seen before and after each import call, logged
+// with the import, the bytes around it and the stack. Both found the miscompiled return of x86.h's x86_zext32.
+struct EspTraceRow {
+    const char* name;
+    uint32_t esp, ebp, ret;
+};
+enum { kEspRing = 4096 };
+static EspTraceRow* g_espRing = 0;
+static uint32_t g_espCount = 0, g_espTraceAt = 0, g_stackWatch = 0, g_stackWatched = 0;
+static bool g_callDiagnostics = false;
+static void call_diagnostics_init() {
+    if (getenv("ISAAC360_ESP_TRACE") && atoi(getenv("ISAAC360_ESP_TRACE"))) g_espRing = new EspTraceRow[kEspRing]();
+    if (getenv("ISAAC360_ESP_TRACE_AT")) g_espTraceAt = (uint32_t)strtoul(getenv("ISAAC360_ESP_TRACE_AT"), 0, 10);
+    if (getenv("ISAAC360_STACK_WATCH")) g_stackWatch = (uint32_t)strtoul(getenv("ISAAC360_STACK_WATCH"), 0, 16);
+    g_callDiagnostics = g_espRing || g_stackWatch;
+}
+void esp_trace_dump() {
+    if (!g_espRing || !g_espCount) return;
+    uint32_t first = g_espCount > kEspRing ? g_espCount - kEspRing : 0;
+    for (uint32_t i = first; i < g_espCount; ++i) {
+        const EspTraceRow& r = g_espRing[i % kEspRing];
+        recomp_log("esp trace %u: %s esp %08x ebp %08x return %08x", i + 1, r.name, r.esp, r.ebp, r.ret);
+    }
+}
+static void call_diagnostics_before(X86* c, const Thunk& t, const GuestThread* th) {
+    if (g_espRing && th->sampleSlot <= 0) {
+        EspTraceRow& r = g_espRing[g_espCount % kEspRing];
+        r.name = t.name.c_str();
+        r.esp = c->r[4];
+        r.ebp = c->r[5];
+        r.ret = RD32(c->r[4]);
+        if (++g_espCount == g_espTraceAt) esp_trace_dump();
+    }
+    if (g_stackWatch && RD32(g_stackWatch) != g_stackWatched) {
+        recomp_log("stack watch: %08x is %08x before %s (changed by translated code since the last import call; call %u, "
+                   "esp %08x, return %08x)", g_stackWatch, RD32(g_stackWatch), t.name.c_str(), g_espCount, c->r[4],
+                   RD32(c->r[4]));
+        g_stackWatched = RD32(g_stackWatch);
+    }
+}
+static void call_diagnostics_after(X86* c, const Thunk& t) {
+    if (!g_stackWatch || RD32(g_stackWatch) == g_stackWatched) return;
+    std::string bytes;
+    for (uint32_t a = g_stackWatch - 48; a < g_stackWatch + 16; ++a) {
+        uint8_t v = RD8(a);
+        bytes += v >= 32 && v < 127 ? (char)v : '.';
+    }
+    recomp_log("stack watch: %08x is %08x after %s (return %08x); 48 bytes before it and 16 after: %s", g_stackWatch,
+               RD32(g_stackWatch), t.name.c_str(), RD32(c->r[4]), bytes.c_str());
+    recomp_log("stack watch: esp %08x ebp %08x, arguments %08x %08x %08x %08x %08x %08x", c->r[4], c->r[5],
+               RD32(c->r[4] + 4), RD32(c->r[4] + 8), RD32(c->r[4] + 12), RD32(c->r[4] + 16), RD32(c->r[4] + 20),
+               RD32(c->r[4] + 24));
+    guest_backtrace(c);
+    g_stackWatched = RD32(g_stackWatch);
+}
 static void call_thunk(X86* c, uint32_t target) {
     uint32_t i = (target - kThunkBase) / 16;
     if (i >= g_thunks.size()) recomp_fatal(c, "call to a bad thunk %08x", target);
@@ -1078,7 +1316,9 @@ static void call_thunk(X86* c, uint32_t target) {
     const char* outer = th->thunkName;
     th->thunkName = t.name.c_str();
     if (th->sampleSlot >= 0) g_sampleThunk[th->sampleSlot] = th->thunkName;
+    if (g_callDiagnostics) call_diagnostics_before(c, t, th);
     t.fn(c);
+    if (g_callDiagnostics) call_diagnostics_after(c, t);
     th->thunkName = outer;
     if (th->sampleSlot >= 0) g_sampleThunk[th->sampleSlot] = outer;
 }
@@ -1814,6 +2054,8 @@ static X86* make_cpu(uint32_t stackSize) {
     }
     c->fs_base = tib;
     c->r[4] = (stack + stackSize - 64) & ~15u;
+    // ISAAC360_STACK_SHIFT=N (a diagnostic): each thread's stack starts N bytes lower (the stack's alignment)
+    if (const char* shift = getenv("ISAAC360_STACK_SHIFT")) c->r[4] -= (uint32_t)atoi(shift) & ~3u;
     return c;
 }
 
@@ -2047,6 +2289,7 @@ int recomp_run(const RecompConfig& cfg) {
     g_images.push_back(exe);
     g_heapTop = kGuestHeapLow;
     g_heapEnd = g_mem_size;
+    call_diagnostics_init();
     shims_after_load();
     // the game's DLLs, rebased by tools/recomp/rebase.py into the free space after isaac-ng.exe's image
     // (Lua5.3.3r.dll at 0x00D40000, msvcp140.dll at 0x00D80000), so guest memory is 16 MB plus the heap

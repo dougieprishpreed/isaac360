@@ -1,7 +1,8 @@
 -- isaac360 stress test (tools/stage_console.py --stress-test): a new run on HARD plays itself for ~15 minutes, so the
 -- console can be left alone with it, its step on the screen and in the log ("isaac360 stress test: ..."):
 --   1. the Basement's room 420 with ten Gapers, again and again, under pills (Bad Trip first), cards and active items
---      with screen effects, Wavy Cap last; an Exit to the menu and Continue in the middle of the effects;
+--      with screen effects; an Exit to the menu and Continue in the middle of the effects (no Wavy Cap: its
+--      distortion stayed on through every floor after it and was in all the later rooms' numbers, console boot 44);
 --   2. every floor and alternate floor from the Basement to the Void: each floor's largest room for 8 s, then its boss
 --      room for 10 s, with an Exit and Continue in every third boss fight;
 --   3. three Exits and Continues in a row.
@@ -103,7 +104,6 @@ local effects = {
     {"the Book of Revelations", item(CollectibleType.COLLECTIBLE_BOOK_OF_REVELATIONS)},
     {"Monstro's Tooth", item(CollectibleType.COLLECTIBLE_MONSTROS_TOOTH)},
     {"Mama Mega!", item(CollectibleType.COLLECTIBLE_MAMA_MEGA)},
-    {"Wavy Cap (it stays for this floor)", item(CollectibleType.COLLECTIBLE_WAVY_CAP)},
 }
 step(30, nil, command("goto d.420"))
 step(20, "the Basement's room 420 with ten Gapers", gapers)

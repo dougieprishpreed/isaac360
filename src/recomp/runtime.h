@@ -63,6 +63,13 @@ struct GuestHeapStats {
     uint32_t freeRuns;                        // free runs over 2 KB now
 };
 void guest_heap_stats(GuestHeapStats* out);
+// where the guest heap's memory is (the memory parts lines, shims_gl.cpp): bytes in its small-block slabs (blocks of
+// 256 bytes and less, no header) and how much of them is in use, free blocks waiting in the small lists, free
+// runs, and the runs' pages given back to the console
+struct GuestHeapParts {
+    uint64_t slabs, slabUsed, smallFree, runsFree, given, top;
+};
+void guest_heap_parts(GuestHeapParts* out);
 // ISAAC360_HEAP_CHECK=1 (runtime.cpp): guard bytes, freed blocks filled and held back; the shims say where a block
 // was made or freed ("made from", "freed from") for its reports
 bool guest_heap_checking();

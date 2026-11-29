@@ -833,6 +833,16 @@ static void present_and_log() {
                        fallbackBytes >> 20, (unsigned)(lz >> 20), (unsigned)(raw >> 20), (unsigned)(queue >> 20),
                        (unsigned)(pool >> 20), (unsigned)(al_sfx_bytes() >> 20));
         }
+        // where the guest heap goes (the PC too): its small-block slabs, free blocks and runs, pages given back
+        if (g_frames == 3 || g_frames % 600 == 0) {
+            GuestHeapParts gp;
+            guest_heap_parts(&gp);
+            recomp_log("memory parts: guest heap %u MB in use (%u MB of it small blocks in %u MB of slabs), small "
+                       "blocks free %u MB, free runs %u MB (%u MB of their pages given back), top %u MB; the game's "
+                       "VirtualAlloc %u MB", guest_heap_used() >> 20, (unsigned)(gp.slabUsed >> 20),
+                       (unsigned)(gp.slabs >> 20), (unsigned)(gp.smallFree >> 20), (unsigned)(gp.runsFree >> 20),
+                       (unsigned)(gp.given >> 20), (unsigned)(gp.top >> 20), guest_vm_committed_bytes() >> 20);
+        }
         static bool traceReads = getenv("ISAAC360_TRACE_READS") != 0;
         if (traceReads) vf_dump_readers(log_line);
         if (!g_glCounts.empty()) gl_write_counts();
