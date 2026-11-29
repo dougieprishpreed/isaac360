@@ -52,6 +52,7 @@ extern uint32_t (*g_hostReserveUses)();
 void gl_note_free_memory(uint32_t bytes);           // shims_gl.cpp
 extern "C" size_t spire_big_bytes(void);            // src/recomp/big_alloc.c
 extern "C" void spire_big_fallbacks(size_t* count, size_t* bytes);
+extern "C" size_t spire_sbrk_reserved(void);         // big_alloc.c: newlib's heap's address space (its sbrk)
 extern "C" int (*spire_alloc_failed)(void);         // big_alloc.c: a malloc that found no memory asks it, then tries again
 extern std::atomic<bool> g_quitRequested;           // shims_gl.cpp: the game thread quits at its frame's end
 extern void (*g_hostQuit)();
@@ -392,6 +393,16 @@ void* GameMain(void*) {
     g_hostHeapParts = HostHeapParts;
     g_hostQuit = Quit;
     if (ReserveTake() < 0) recomp_log("memory: no memory for the emergency reserve at start-up");
+    {
+        // the title's address space (767 MB): newlib's heap's share (big_alloc.c's sbrk), the guest's, the rest
+        MM_QUERY_STATISTICS_RESULT st;
+        memset(&st, 0, sizeof(st));
+        st.size = sizeof(st);
+        if (NT_SUCCESS(MmQueryStatistics(&st)))
+            recomp_log("memory: address space %u MB reserved of %u (newlib's heap may grow to %u MB), %u MB free",
+                       st.title.reserved_virtual_memory_bytes >> 20, st.title.total_virtual_memory_bytes >> 20,
+                       (unsigned)(spire_sbrk_reserved() >> 20), st.title.available_pages >> 8);
+    }
     g_hostReserveRelease = ReserveRelease;
     g_hostReserveTake = ReserveTake;
     g_hostReserveUses = ReserveUses;

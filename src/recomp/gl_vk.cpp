@@ -4323,8 +4323,22 @@ void log_effect(int i) {
                GLVK_PROGRAMS[i].label, e.first, e.last, e.frames, e.timed ? e.gpuMs / e.timed : 0.0, e.timed);
 }
 
+// ISAAC360_EFFECT_SHOTS=N (with the effect lines): the picture of each effect's Nth frame drawn, as
+// effect_<frame>_<shader>.bmp beside the log (shims_gl.cpp gl_vk_shot): what an effect looks like on the console
+// (console boot 43: Bad Trip's bloom drew 60 frames, but the user saw no effect)
+std::string g_effectShot;
+
+const char* gl_vk_take_effect_shot() {
+    static std::string taken;
+    if (g_effectShot.empty()) return 0;
+    taken.swap(g_effectShot);
+    g_effectShot.clear();
+    return taken.c_str();
+}
+
 void effects_frame() {
     static const bool on = getenv("ISAAC360_PROFILE") || getenv("ISAAC360_EFFECT_LOG");
+    static const uint32_t shotAt = getenv("ISAAC360_EFFECT_SHOTS") ? (uint32_t)atoi(getenv("ISAAC360_EFFECT_SHOTS")) : 0;
     uint64_t mask = g_effectMask;
     g_effectMask = 0;
     g_frameMask[g_frame] = mask;
@@ -4340,6 +4354,13 @@ void effects_frame() {
             }
             e.last = now;
             ++e.frames;
+            static uint32_t shotsTaken = 0;                 // at most 16 a session (each a few MB on the drive)
+            if (shotAt && e.frames == shotAt && e.first > 3 && shotsTaken < 16) {
+                ++shotsTaken;
+                const char* label = GLVK_PROGRAMS[i].label;
+                const char* slash = strrchr(label, '/');
+                g_effectShot = slash ? slash + 1 : label;
+            }
         } else if (e.on && now - e.last > (uint32_t)kEffectGap) {
             if (e.first > 3) log_effect(i);         // not the programs drawn since the start
             e.on = false;

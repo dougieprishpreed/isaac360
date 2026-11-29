@@ -472,7 +472,8 @@ VFile* vf_open(const std::string& hostPath, const std::string& mode, bool shared
     v->mode = mode;
     bool writeOnly = (mode.find('w') != std::string::npos || mode.find('a') != std::string::npos) &&
                      mode.find('+') == std::string::npos && mode.find('r') == std::string::npos;
-    const std::string key = path_key(hostPath);
+    // the game's data needs no key (the archive mount opens its archive once for each of ~28,000 entries)
+    const std::string key = shared && readOnlyBinary && !writeOnly ? std::string() : path_key(hostPath);
     if (writeOnly) {
         // the open itself goes to the writer (on the console it costs ~110 ms); a failure shows as lost writes
         WriteOp op;

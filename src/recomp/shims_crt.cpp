@@ -15,6 +15,7 @@
 #include <time.h>
 #include <sys/stat.h>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -64,6 +65,15 @@ void s_fopen_body(X86* c) {
     std::string lower = path;
     for (size_t i = 0; i < lower.size(); ++i) lower[i] = lower[i] == '\\' ? '/' : (char)tolower((unsigned char)lower[i]);
     bool shared = !write && (lower.compare(0, 10, "resources/") == 0 || lower.compare(0, 12, "./resources/") == 0);
+    // the start-up's archive load (the game's "load archives": 2.5 s on the console, 0.25 on the PC): each archive's
+    // first open with the time and the main thread's file work so far, so the log shows where the time goes
+    if (g_startFiles && lower.size() > 2 && lower.compare(lower.size() - 2, 2, ".a") == 0) {
+        static std::set<std::string> opened;
+        if (opened.insert(lower).second)
+            recomp_log("start-up: %s first opened at %.2f s (freads so far %.0f ms, the drive's reads %.0f ms, fopens "
+                       "%llu in %.0f ms)", path.c_str(), recomp_seconds_running(), g_startFreadMs, vf_disk_ms(),
+                       (unsigned long long)g_startFopens, g_startFopenMs);
+    }
     VFile* f = vf_open(recomp_host_path(path, write), mode, shared);
     if (!f) {
         recomp_log("fopen %s (%s): not found", path.c_str(), mode.c_str());

@@ -263,10 +263,17 @@ void gl_vk_shot(uint32_t frame) {
             if (*p == ',') ++p;
         }
     }
-    if (!shots.count(frame)) return;
     std::vector<uint8_t> px;
     int w = 0, h = 0;
-    char name[64];
+    char name[96];
+    // ISAAC360_EFFECT_SHOTS (gl_vk.cpp effects_frame): an effect's picture a few frames into it
+    if (const char* effect = gl_vk_take_effect_shot()) {
+        if (gl_vk_read_frame(px, w, h)) {
+            snprintf(name, sizeof(name), "/effect_%05u_%s.bmp", frame, effect);
+            write_bmp(recomp_out_dir() + name, px, w, h);
+        }
+    }
+    if (!shots.count(frame)) return;
     if (gl_vk_read_frame(px, w, h)) {
         sprintf(name, "/shot_%05u.bmp", frame);
         write_bmp(recomp_out_dir() + name, px, w, h);
