@@ -8,7 +8,9 @@
 #include <deque>
 #include <list>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <thread>
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
@@ -174,7 +176,37 @@ Reader* reader_for(const std::string& path) {
 // the files again (an open, a stat, a listing, remove, rename, a seek) first waits for the queue to empty.
 struct AsyncFile {
     FILE* f;
+    std::string key;                                // path_key of its path
 };
+
+// a host path as one key whatever its spelling: '/' for '\', lower case, no "./" or doubled slashes
+std::string path_key(const std::string& p) {
+    std::string k;
+    for (size_t i = 0; i < p.size(); ++i) {
+        char ch = p[i] == '\\' ? '/' : (char)tolower((unsigned char)p[i]);
+        if (ch == '/' && !k.empty() && k[k.size() - 1] == '/') continue;
+        k += ch;
+    }
+    for (size_t at; (at = k.find("/./")) != std::string::npos;) k.erase(at, 2);
+    while (k.compare(0, 2, "./") == 0) k.erase(0, 2);
+    return k;
+}
+
+// Files only written, by path_key: the writer's operations queued or running for each, and for each file open for
+// writing or not yet done by the writer, the bytes the game wrote to it (a file opened with "w": the whole file, up to
+// WRITTEN_MAX) or none (append modes, past WRITTEN_MAX). A read-open of a file the game has closed but the writer has
+// not finished is served from those bytes, and a read-open of a file with nothing queued doesn't wait for the writer.
+// Console boot 39: at an exit the game writes each save slot's files and reads them straight back, 15 read-opens in
+// the menu's load, each of which waited for the whole queue (a USB open for writing ~110 ms): fopen was 20% of the
+// exit's load.
+struct Written {
+    std::shared_ptr<std::vector<uint8_t> > data;    // the bytes written, or none
+    AsyncFile* stream;                              // the stream that writes it
+    bool open;                                      // not closed yet
+};
+enum { WRITTEN_MAX = 1 << 20 };
+std::map<std::string, int> g_pendingOps;            // under g_writeLock
+std::map<std::string, Written> g_written;
 
 struct WriteOp {
     enum Kind { OPEN, WRITE, FLUSH, CLOSE } kind;
@@ -202,11 +234,18 @@ void writer_thread(void*) {
         g_writerBusy = true;
         l.unlock();
         AsyncFile* a = op.file;
+        const std::string key = a->key;                 // a CLOSE deletes the file's record
+        bool failed = false;
         switch (op.kind) {
-        case WriteOp::OPEN:
+        case WriteOp::OPEN: {
+            // ISAAC360_WRITE_DELAY_MS=N (the PC): each open takes N ms longer, as a USB open for writing on the console
+            static const int delayMs = getenv("ISAAC360_WRITE_DELAY_MS") ? atoi(getenv("ISAAC360_WRITE_DELAY_MS")) : 0;
+            if (delayMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
             a->f = fopen(op.path.c_str(), op.mode.c_str());
             if (a->f) setvbuf(a->f, 0, _IOFBF, 64 << 10);   // the drive's requests in 64 KB, not newlib's 1 KB
+            failed = !a->f;
             break;
+        }
         case WriteOp::WRITE:
             if (a->f) fwrite(&op.data[0], 1, op.data.size(), a->f);
             break;
@@ -220,6 +259,16 @@ void writer_thread(void*) {
         }
         l.lock();
         g_writerBusy = false;
+        std::map<std::string, int>::iterator p = g_pendingOps.find(key);
+        if (p != g_pendingOps.end() && --p->second <= 0) {
+            g_pendingOps.erase(p);
+            std::map<std::string, Written>::iterator w = g_written.find(key);
+            if (w != g_written.end() && !w->second.open) g_written.erase(w);   // on the drive now
+        }
+        if (failed) {                                   // nothing reaches the drive: no read-backs of its bytes
+            std::map<std::string, Written>::iterator w = g_written.find(key);
+            if (w != g_written.end() && w->second.stream == a) w->second.data.reset();
+        }
         if (g_writes.empty()) g_writeIdle.notify_all();
     }
 }
@@ -231,6 +280,7 @@ void push_write(WriteOp& op) {
         // a small stack, as the other host threads (a thread without a size takes the .xex's default)
         host_thread_start(writer_thread, 0, 256u << 10);
     }
+    ++g_pendingOps[op.file->key];
     g_writes.push_back(WriteOp());
     WriteOp& back = g_writes.back();
     back.kind = op.kind;
@@ -243,6 +293,15 @@ void push_write(WriteOp& op) {
 
 void queue_write(WriteOp::Kind kind, AsyncFile* a, const void* data, size_t bytes) {
     std::lock_guard<std::mutex> l(g_writeLock);
+    // the bytes for read-backs (g_written) of the file this stream writes, and its close
+    std::map<std::string, Written>::iterator w = g_written.find(a->key);
+    if (w != g_written.end() && w->second.stream == a && w->second.open) {
+        if (kind == WriteOp::WRITE && w->second.data) {
+            if (w->second.data->size() + bytes > WRITTEN_MAX) w->second.data.reset();
+            else w->second.data->insert(w->second.data->end(), (const uint8_t*)data, (const uint8_t*)data + bytes);
+        }
+        if (kind == WriteOp::CLOSE) w->second.open = false;
+    }
     // a write after a write to the same file joins it, and a flush after a flush is one flush
     if (!g_writes.empty() && g_writes.back().file == a && g_writes.back().kind == kind &&
         (kind == WriteOp::WRITE || kind == WriteOp::FLUSH)) {
@@ -267,7 +326,8 @@ void vf_drain() {
 struct VFile {
     FILE* f;                            // a plain host file, or
     Reader* r;                          // a shared reader with this stream's position, or
-    AsyncFile* a;                       // a file only written, through the writer thread
+    AsyncFile* a;                       // a file only written, through the writer thread, or
+    std::shared_ptr<const std::vector<uint8_t> > mem;   // the bytes of a file the writer still holds (g_written)
     std::string path;                   // the host path it was opened with (empty for stdin/stdout/stderr)
     int64_t pos;
     bool eof, err;
@@ -326,6 +386,31 @@ void vf_stats(uint64_t* opens, uint64_t* bytes, uint64_t* disk) {
     *disk = g_disk;
 }
 
+// a read-back served from written bytes: ISAAC360_WRITTEN_CHECK=1 waits for the writer and compares them with the
+// file on the drive (the PC), and the first few are logged
+static void served_read_back(VFile* v) {
+    static uint32_t served = 0, differ = 0;
+    static const bool check = getenv("ISAAC360_WRITTEN_CHECK") != 0;
+    ++served;
+    if (check) {
+        vf_drain();
+        std::vector<uint8_t> disk;
+        if (FILE* f = fopen(v->path.c_str(), "rb")) {
+            uint8_t buf[16384];
+            for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0;) disk.insert(disk.end(), buf, buf + n);
+            fclose(f);
+        }
+        if (disk != *v->mem && ++differ <= 8)
+            recomp_log("written check: %s read back from memory (%u bytes) differs from the drive's (%u)", v->path.c_str(),
+                       (unsigned)v->mem->size(), (unsigned)disk.size());
+        if (served % 10 == 0)
+            recomp_log("written check: %u read-backs served from memory, %u differ", served, differ);
+    }
+    if (served <= 3)
+        recomp_log("files: %s read back from the bytes written while the writer finishes it (%u bytes)", v->path.c_str(),
+                   (unsigned)v->mem->size());
+}
+
 VFile* vf_open(const std::string& hostPath, const std::string& mode, bool shared) {
     ++g_opens;
     VFile* v = new VFile;
@@ -340,16 +425,23 @@ VFile* vf_open(const std::string& hostPath, const std::string& mode, bool shared
     v->path = hostPath;
     bool writeOnly = (mode.find('w') != std::string::npos || mode.find('a') != std::string::npos) &&
                      mode.find('+') == std::string::npos && mode.find('r') == std::string::npos;
+    const std::string key = path_key(hostPath);
     if (writeOnly) {
         // the open itself goes to the writer (on the console it costs ~110 ms); a failure shows as lost writes
         WriteOp op;
         op.kind = WriteOp::OPEN;
         op.file = v->a = new AsyncFile;
         v->a->f = 0;
+        v->a->key = key;
         op.path = hostPath;
         op.mode = mode;
         std::lock_guard<std::mutex> l(g_writeLock);
         push_write(op);
+        // "w" starts the file empty, so its bytes are what the game writes; an append adds to bytes not known here
+        Written& w = g_written[key];
+        w.data.reset(mode.find('w') != std::string::npos ? new std::vector<uint8_t>() : 0);
+        w.stream = v->a;
+        w.open = true;
         return v;
     }
     // the game's data (resources/, never written) needn't wait for the writer: the console's doors waited on the game's
@@ -357,8 +449,22 @@ VFile* vf_open(const std::string& hostPath, const std::string& mode, bool shared
     if (shared && readOnlyBinary) {
         v->r = reader_for(hostPath);
     } else {
-        vf_drain();                     // it may read what the writer still holds
+        // another file waits for the writer only if the writer holds this one; a file the game closed but the writer
+        // has yet to finish is read from the bytes written (g_written)
+        bool readOnly = mode.find_first_of("wa+") == std::string::npos, wait = !readOnly;
+        if (readOnly) {
+            std::lock_guard<std::mutex> l(g_writeLock);
+            std::map<std::string, Written>::iterator w = g_written.find(key);
+            if (w != g_written.end() && !w->second.open && w->second.data) v->mem = w->second.data;
+            else wait = w != g_written.end() || g_pendingOps.count(key) != 0;
+        }
+        if (v->mem) {
+            served_read_back(v);
+            return v;
+        }
+        if (wait) vf_drain();           // it may read what the writer still holds
         v->f = fopen(hostPath.c_str(), mode.c_str());
+        if (v->f && readOnly) setvbuf(v->f, 0, _IOFBF, 64 << 10);   // the drive's requests in 64 KB, not newlib's 1 KB
     }
     if (!v->f && !v->r) {
         delete v;
@@ -384,10 +490,16 @@ void vf_close(VFile* v) {
     delete v;
 }
 
-// a file only written becomes a plain one (a seek): its queue done, the writer's FILE is the stream's
+// a file only written becomes a plain one (a seek): its queue done, the writer's FILE is the stream's (and its bytes
+// are no longer all in g_written)
 static void make_direct(VFile* v) {
     if (!v->a) return;
     vf_drain();
+    {
+        std::lock_guard<std::mutex> l(g_writeLock);
+        std::map<std::string, Written>::iterator w = g_written.find(v->a->key);
+        if (w != g_written.end() && w->second.stream == v->a) g_written.erase(w);
+    }
     v->f = v->a->f;
     delete v->a;
     v->a = 0;
@@ -397,7 +509,7 @@ size_t vf_read(VFile* v, void* buf, size_t size, size_t n) {
     if (!size || !n) return 0;
     g_bytes += (uint64_t)size * n;
     if (v->f) return fread(buf, size, n, v->f);
-    if (!v->r) {                        // a file only written
+    if (!v->r && !v->mem) {             // a file only written
         v->err = true;
         return 0;
     }
@@ -413,7 +525,14 @@ size_t vf_read(VFile* v, void* buf, size_t size, size_t n) {
     static const bool traceEntries = getenv("ISAAC360_TRACE_ENTRIES") != 0;
     if (traceEntries && recomp_count_window())
         recomp_log("entry read %s +%lld %u", v->path.c_str(), (long long)v->pos, (unsigned)(want - got));
-    size_t r = v->r->read(v->pos, out + got, want - got);
+    size_t r = 0;
+    if (v->r) {
+        r = v->r->read(v->pos, out + got, want - got);
+    } else if (v->pos < (int64_t)v->mem->size()) {
+        r = (size_t)((int64_t)v->mem->size() - v->pos);
+        if (r > want - got) r = want - got;
+        memcpy(out + got, &(*v->mem)[(size_t)v->pos], r);
+    }
     v->pos += (int64_t)r;
     got += r;
     if (got < want) v->eof = true;
@@ -440,7 +559,8 @@ int vf_seek(VFile* v, int64_t off, int whence) {
         return fseeko(v->f, (off_t)off, whence);
 #endif
     }
-    int64_t base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? v->pos : v->r->size;
+    int64_t end = v->r ? v->r->size : v->mem ? (int64_t)v->mem->size() : v->pos;
+    int64_t base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? v->pos : end;
     if (base + off < 0) return -1;
     v->pos = base + off;
     v->unget = -1;

@@ -190,6 +190,9 @@ uint64_t shims_job_idle_waits();                            // shims_kernel32.cp
 uint64_t shims_main_clock_reads();                          // shims_kernel32.cpp
 uint32_t (*g_hostFreeMemory)() = 0;                // the console's free memory in bytes (host_xsdk.cpp), for the log
 uint32_t (*g_hostHeapBytes)() = 0;                 // the console's C heap and big blocks (host_xsdk.cpp)
+// the host heap's parts (host_xsdk.cpp): newlib's arena, the bytes in use in it, the big blocks beside it
+void (*g_hostHeapParts)(uint32_t* arena, uint32_t* inUse, uint32_t* big) = 0;
+uint64_t al_sfx_bytes();                           // shims_al.cpp
 // the console's emergency reserve (host_xsdk.cpp): given to an allocation that finds no memory, taken again at the GL
 // layer's safe points (gl_vk.cpp check_free_memory), the times it was given
 bool (*g_hostReserveRelease)() = 0;
@@ -788,6 +791,18 @@ static void present_and_log() {
         recomp_log("frame %u at %.1f s, heap %u MB, images %u MB (+%u MB packed)%s%s%s", g_frames, t,
                    guest_heap_used() >> 20, (unsigned)(gl_vk_image_bytes() >> 20), (unsigned)(gl_vk_packed_bytes() >> 20),
                    free, counts, mem);
+        // where the host heap goes: newlib's arena (it never shrinks) against what is in use in it, the big blocks;
+        // the GL layer's compressed and raw pixels, the reload pool's images, the sound effects' samples
+        if (g_hostHeapParts && g_frames % 600 == 0) {
+            uint32_t arena = 0, inUse = 0, big = 0;
+            g_hostHeapParts(&arena, &inUse, &big);
+            uint64_t lz = 0, raw = 0, queue = 0, pool = 0;
+            gl_vk_memory_parts(&lz, &raw, &queue, &pool);
+            recomp_log("memory parts: host heap = newlib's %u MB (%u in use) + big blocks %u MB; textures' compressed "
+                       "pixels %u MB, raw kept %u, packer queue %u; reload pool images %u MB; sound effects %u MB",
+                       arena >> 20, inUse >> 20, big >> 20, (unsigned)(lz >> 20), (unsigned)(raw >> 20),
+                       (unsigned)(queue >> 20), (unsigned)(pool >> 20), (unsigned)(al_sfx_bytes() >> 20));
+        }
         static bool traceReads = getenv("ISAAC360_TRACE_READS") != 0;
         if (traceReads) vf_dump_readers(log_line);
         if (!g_glCounts.empty()) gl_write_counts();

@@ -622,3 +622,4 @@ const ShimDef kAl[] = {
 }
 
 void shims_al_register() { shim_register(kAl, (int)(sizeof(kAl) / sizeof(kAl[0]))); }
+uint64_t al_sfx_bytes() { return g_fxBytes; }      // the sound effects' samples in memory (the frame lines)

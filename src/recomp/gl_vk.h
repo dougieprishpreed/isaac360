@@ -62,6 +62,7 @@ void gl_vk_next_pixels(uint32_t buf, uint32_t bytes, const std::string& key,
                        const std::shared_ptr<const std::vector<uint8_t> >& packed, bool filled);
 double gl_vk_gpu_max_reset();       // the longest frame of GPU work since the last call
 void gl_vk_gpu_trace_next();        // ISAAC360_PROFILE: stamp the next frame's draws one by one (gpu trace lines)
+void gl_vk_memory_parts(uint64_t* lz, uint64_t* rawKept, uint64_t* packQueue, uint64_t* poolImages);
 uint64_t gl_vk_packed_bytes();      // host memory held by packed texture pixels (gl_vk.cpp, lazy textures)
 void gl_vk_write_texture_list();    // build/recomp/textures.txt
 void gl_vk_write_stats();           // build/recomp/gl_stats.txt (ISAAC360_GL_STATS)

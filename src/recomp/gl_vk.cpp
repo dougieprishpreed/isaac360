@@ -2245,7 +2245,9 @@ bool reclaim_images() {
 }
 
 // Memory at the GL layer's safe points (between GL calls on its thread, where its state can change): as textures
-// arrive (once a MB given, or for an upload of a MB or more) and at every 30th frame's end. A load gives its textures
+// arrive and before a draw makes its textures' images (once a MB of either, or for one of a MB or more) and at every
+// 30th frame's end. Console boot 39: free memory fell to 3 MB in an exit's load as the menu's first draws made 12 MB
+// of images, the run's textures not deleted until the next frame, with no check between. A load gives its textures
 // inside one long frame, where the frame-end checks don't run, and a failed allocation can't make room itself (it may
 // be another thread's, or in the middle of a GL call). Console boot 38: exiting a run during a boss fight, the menu's
 // load took free memory from 39 MB to none (the host heap 76 -> 101 MB: the packer's queue and the raw pixels kept
@@ -2258,7 +2260,8 @@ bool reclaim_images() {
 // frame uses give their memory back (reclaim_images, the guest heap's free runs too); the reserve is taken again once
 // RESERVE_BACK is free.
 enum { LOW_FREE = 16 << 20, GARBAGE_NOW = 16 << 20, RESERVE_BACK = 32 << 20 };
-uint64_t g_freeCheckedAt = 0;                       // g_texBytes at the last check
+uint64_t g_memProgress = 0;                         // bytes of textures given and images to be made (the checks' pace)
+uint64_t g_freeCheckedAt = 0;                       // g_memProgress at the last check
 uint32_t g_reserveUsesSeen = 0;                     // the reserve's uses this layer has answered
 // Below the floor the relief runs again only once memory has fallen RELIEF_STEP below what the last one left, or
 // RELIEF_FRAMES later: memory that stays short (what is left is in use) made it run at every check for nothing, a GPU
@@ -2284,8 +2287,9 @@ void check_free_memory(size_t coming, bool frameEnd) {
     if (busy) return;
     const uint32_t uses = g_hostReserveUses ? g_hostReserveUses() : 0;
     const bool spent = uses != g_reserveUsesSeen;
-    if (!spent && !frameEnd && coming < (1u << 20) && g_texBytes - g_freeCheckedAt < (1u << 20)) return;
-    g_freeCheckedAt = g_texBytes;
+    g_memProgress += coming;
+    if (!spent && !frameEnd && coming < (1u << 20) && g_memProgress - g_freeCheckedAt < (1u << 20)) return;
+    g_freeCheckedAt = g_memProgress;
     const uint32_t before = g_hostFreeMemory();
     gl_note_free_memory(before);
     const bool again = !g_reliefFrame || before + RELIEF_STEP <= g_reliefLeft ||
@@ -2713,14 +2717,25 @@ void draw(uint32_t mode, int count, uint32_t indexType, uint32_t indices, int fi
         log_once("a draw of %u vertices does not fit the rings", nverts);
         return;
     }
-    // packed textures this draw samples get their images now, outside the pass (an upload ends one)
-    if (g_lazyTextures)
+    // packed textures this draw samples get their images now, outside the pass (an upload ends one); free memory is
+    // checked first, before any of them has one (a relief then can't take an image this draw has just made)
+    if (g_lazyTextures) {
+        size_t making = 0;
+        for (size_t u = 0; u < p.uniforms.size(); ++u) {
+            if (p.uniforms[u].bytes >= 0) continue;
+            uint32_t unit = (uint32_t)p.samplerUnit[p.uniforms[u].offset];
+            std::map<uint32_t, Texture>::iterator it = g_textures.find(unit < MAX_UNITS ? g_units[unit] : 0);
+            if (it != g_textures.end() && !it->second.img.image && has_pixels(it->second))
+                making += (size_t)it->second.lw * it->second.lh * (it->second.alpha ? 1 : 4);
+        }
+        if (making) check_free_memory(making, false);
         for (size_t u = 0; u < p.uniforms.size(); ++u) {
             if (p.uniforms[u].bytes >= 0) continue;
             uint32_t unit = (uint32_t)p.samplerUnit[p.uniforms[u].offset];
             std::map<uint32_t, Texture>::iterator it = g_textures.find(unit < MAX_UNITS ? g_units[unit] : 0);
             if (it != g_textures.end() && !it->second.img.image && has_pixels(it->second)) materialize(it->second);
         }
+    }
     f = &g_frames[g_frame];
     if (f->vOff + vbytes > VERTEX_RING || f->iOff + ibytes > INDEX_RING) flush_wait();
     if (!g_bloomDesc)
@@ -4165,6 +4180,14 @@ double gl_vk_gpu_max_reset() {
 }
 void gl_vk_gpu_trace_next() { g_gpuTraceNext = g_queries != VK_NULL_HANDLE; }
 uint64_t gl_vk_packed_bytes() { return g_packedBytes; }
+// the packed bytes' parts: compressed pixels (textures' and the reload pool's), raw pixels kept for first draws,
+// raw pixels the packer has yet to compress; and the reload pool's images
+void gl_vk_memory_parts(uint64_t* lz, uint64_t* rawKept, uint64_t* packQueue, uint64_t* poolImages) {
+    *rawKept = g_rawKept;
+    *packQueue = g_packHeld;
+    *lz = g_packedBytes > g_rawKept + g_packHeld ? g_packedBytes - g_rawKept - g_packHeld : 0;
+    *poolImages = g_poolBytes;
+}
 
 void write_shader_samples() {
     FILE* f = fopen("build/recomp/shader_samples.txt", "w");
