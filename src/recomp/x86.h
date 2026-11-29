@@ -76,20 +76,40 @@ static inline __attribute__((always_inline)) uint64_t x86_zext32(uint32_t a) {
 #define x86_zext32(a) ((uint64_t)(uint32_t)(a))
 #endif
 
-static inline uint8_t RD8(uint32_t a) { return g_mem[a]; }
-static inline uint16_t RD16(uint32_t a) { uint16_t v; memcpy(&v, g_mem + a, 2); return X86_BSWAP16(v); }
-static inline uint32_t RD32(uint32_t a) { uint32_t v; memcpy(&v, g_mem + a, 4); return X86_BSWAP32(v); }
-static inline uint64_t RD64(uint32_t a) { uint64_t v; memcpy(&v, g_mem + a, 8); return X86_BSWAP64(v); }
-static inline void WR8(uint32_t a, uint8_t v) { g_mem[a] = v; }
-static inline void WR16(uint32_t a, uint16_t v) { v = X86_BSWAP16(v); memcpy(g_mem + a, &v, 2); }
-static inline void WR32(uint32_t a, uint32_t v) { v = X86_BSWAP32(v); memcpy(g_mem + a, &v, 4); }
-static inline void WR64(uint32_t a, uint64_t v) { v = X86_BSWAP64(v); memcpy(g_mem + a, &v, 8); }
-static inline float RDF(uint32_t a) { uint32_t u = RD32(a); float f; memcpy(&f, &u, 4); return f; }
-static inline double RDD(uint32_t a) { uint64_t u = RD64(a); double d; memcpy(&d, &u, 8); return d; }
-static inline void WRF(uint32_t a, float f) { uint32_t u; memcpy(&u, &f, 4); WR32(a, u); }
-static inline void WRD(uint32_t a, double d) { uint64_t u; memcpy(&u, &d, 8); WR64(a, u); }
-static inline void RDX(uint32_t a, X86Xmm* x) { x->q[0] = RD64(a); x->q[1] = RD64(a + 8); }
-static inline void WRX(uint32_t a, const X86Xmm* x) { WR64(a, x->q[0]); WR64(a + 8, x->q[1]); }
+/* The memory helpers take guest memory's base (m). The usual names pass X86_MEMBASE: g_mem, except in generated
+ * functions, whose REGS()/REGSF() (translate.py's PRELUDE) copy g_mem into a local mem_ and point X86_MEMBASE at it.
+ * A byte store through g_mem may alias g_mem itself, so the console's GCC loaded the pointer again after every store
+ * (console code of F_a15040: seven loads of g_mem in its first 40 instructions); a local whose address is never taken
+ * stays in a register. */
+#define X86_MEMBASE g_mem
+static inline uint8_t RD8_M(const uint8_t* m, uint32_t a) { return m[a]; }
+static inline uint16_t RD16_M(const uint8_t* m, uint32_t a) { uint16_t v; memcpy(&v, m + a, 2); return X86_BSWAP16(v); }
+static inline uint32_t RD32_M(const uint8_t* m, uint32_t a) { uint32_t v; memcpy(&v, m + a, 4); return X86_BSWAP32(v); }
+static inline uint64_t RD64_M(const uint8_t* m, uint32_t a) { uint64_t v; memcpy(&v, m + a, 8); return X86_BSWAP64(v); }
+static inline void WR8_M(uint8_t* m, uint32_t a, uint8_t v) { m[a] = v; }
+static inline void WR16_M(uint8_t* m, uint32_t a, uint16_t v) { v = X86_BSWAP16(v); memcpy(m + a, &v, 2); }
+static inline void WR32_M(uint8_t* m, uint32_t a, uint32_t v) { v = X86_BSWAP32(v); memcpy(m + a, &v, 4); }
+static inline void WR64_M(uint8_t* m, uint32_t a, uint64_t v) { v = X86_BSWAP64(v); memcpy(m + a, &v, 8); }
+static inline float RDF_M(const uint8_t* m, uint32_t a) { uint32_t u = RD32_M(m, a); float f; memcpy(&f, &u, 4); return f; }
+static inline double RDD_M(const uint8_t* m, uint32_t a) { uint64_t u = RD64_M(m, a); double d; memcpy(&d, &u, 8); return d; }
+static inline void WRF_M(uint8_t* m, uint32_t a, float f) { uint32_t u; memcpy(&u, &f, 4); WR32_M(m, a, u); }
+static inline void WRD_M(uint8_t* m, uint32_t a, double d) { uint64_t u; memcpy(&u, &d, 8); WR64_M(m, a, u); }
+static inline void RDX_M(const uint8_t* m, uint32_t a, X86Xmm* x) { x->q[0] = RD64_M(m, a); x->q[1] = RD64_M(m, a + 8); }
+static inline void WRX_M(uint8_t* m, uint32_t a, const X86Xmm* x) { WR64_M(m, a, x->q[0]); WR64_M(m, a + 8, x->q[1]); }
+#define RD8(a) RD8_M(X86_MEMBASE, (a))
+#define RD16(a) RD16_M(X86_MEMBASE, (a))
+#define RD32(a) RD32_M(X86_MEMBASE, (a))
+#define RD64(a) RD64_M(X86_MEMBASE, (a))
+#define WR8(a, v) WR8_M(X86_MEMBASE, (a), (v))
+#define WR16(a, v) WR16_M(X86_MEMBASE, (a), (v))
+#define WR32(a, v) WR32_M(X86_MEMBASE, (a), (v))
+#define WR64(a, v) WR64_M(X86_MEMBASE, (a), (v))
+#define RDF(a) RDF_M(X86_MEMBASE, (a))
+#define RDD(a) RDD_M(X86_MEMBASE, (a))
+#define WRF(a, f) WRF_M(X86_MEMBASE, (a), (f))
+#define WRD(a, d) WRD_M(X86_MEMBASE, (a), (d))
+#define RDX(a, x) RDX_M(X86_MEMBASE, (a), (x))
+#define WRX(a, x) WRX_M(X86_MEMBASE, (a), (x))
 static inline float U2F(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static inline uint32_t F2U(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static inline double Q2D(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
@@ -143,22 +163,22 @@ typedef __vector float XS;
 typedef __vector unsigned int XSu;
 typedef __vector unsigned char XSb;
 #define XS_K(bits) ((XS)(XSu){(bits), (bits), (bits), (bits)})
-static inline XS xs_ld(uint32_t a) {
-    const unsigned char* p = g_mem + a;
+static inline XS xs_ld_M(const uint8_t* m, uint32_t a) {
+    const unsigned char* p = m + a;
     const XSb rev = {3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0};
     XSb lo = vec_ld(0, p), hi = vec_ld(3, p), sh = vec_lvsl(0, p);
     return (XS)vec_perm(lo, hi, vec_perm(sh, sh, rev));
 }
-static inline void xs_st(uint32_t a, XS v) {
+static inline void xs_st_M(uint8_t* m, uint32_t a, XS v) {
     const XSb rev = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
     XSu w = (XSu)vec_perm((XSb)v, (XSb)v, rev);
     if (__builtin_expect(a & 3, 0)) {
         union { XSu v; uint32_t u[4]; } t;
         t.v = w;
-        memcpy(g_mem + a, &t.u[0], 4);
+        memcpy(m + a, &t.u[0], 4);
         return;
     }
-    vec_ste(w, 0, (unsigned int*)(g_mem + a));
+    vec_ste(w, 0, (unsigned int*)(m + a));
 }
 /* lane 0 of an X86Xmm in host memory (the CPU state), as the u[X32(0)] element's address: a word on 4 bytes */
 static inline XS xs_ldcpu(const uint32_t* p) {
@@ -219,8 +239,8 @@ static inline XS xs_cmpmask(XS a, XS b, int imm) {
 #else
 typedef float XS;
 #define XS_K(bits) U2F(bits)
-static inline XS xs_ld(uint32_t a) { return RDF(a); }
-static inline void xs_st(uint32_t a, XS v) { WRF(a, v); }
+static inline XS xs_ld_M(const uint8_t* m, uint32_t a) { return RDF_M(m, a); }
+static inline void xs_st_M(uint8_t* m, uint32_t a, XS v) { WRF_M(m, a, v); }
 static inline XS xs_ldcpu(const uint32_t* p) { return U2F(*p); }
 static inline void xs_stcpu(uint32_t* p, XS v) { *p = F2U(v); }
 static inline uint32_t xs_bits(XS v) { return F2U(v); }
@@ -261,6 +281,8 @@ static inline XS xs_cmpmask(XS a, XS b, int imm) {
     return U2F(r ? 0xffffffffu : 0u);
 }
 #endif
+#define xs_ld(a) xs_ld_M(X86_MEMBASE, (a))
+#define xs_st(a, v) xs_st_M(X86_MEMBASE, (a), (v))
 
 /* comiss/ucomiss fused with their consumer on X86Xmm floats (translate.py fuse_float_compare) */
 static inline int x86_unord(float a, float b) { return a != a || b != b; }

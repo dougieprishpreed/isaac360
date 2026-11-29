@@ -617,11 +617,22 @@ void find_first(X86* c, std::string pattern, bool wide) {
                 if (name == "." || name == ".." || !wild_match(mask.c_str(), name.c_str()) ||
                     !seen.insert(lower_name(name)).second)
                     continue;
+                // the entry's type from the listing itself (xsdk: the directory query's attributes), a stat only for
+                // a file's size: at start-up the game walks its whole folder tree (console boot 44: 3.3% of the
+                // start-up's samples in FindFirstFileW), each stat a request to the drive
                 struct stat st;
                 FindEntry e;
                 e.name = name;
-                e.dir = stat((hostDir + "/" + hostName).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-                e.size = e.dir ? 0 : (uint64_t)st.st_size;
+#if defined(DT_DIR) && defined(DT_REG)
+                if (de->d_type == DT_DIR || de->d_type == DT_REG) {
+                    e.dir = de->d_type == DT_DIR;
+                    e.size = e.dir || stat((hostDir + "/" + hostName).c_str(), &st) != 0 ? 0 : (uint64_t)st.st_size;
+                } else
+#endif
+                {
+                    e.dir = stat((hostDir + "/" + hostName).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+                    e.size = e.dir ? 0 : (uint64_t)st.st_size;
+                }
                 found.push_back(e);
             }
             closedir(d);

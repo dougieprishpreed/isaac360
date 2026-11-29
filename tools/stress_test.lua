@@ -5,13 +5,16 @@
 --      distortion stayed on through every floor after it and was in all the later rooms' numbers, console boot 44);
 --   2. every floor and alternate floor from the Basement to the Void: each floor's largest room for 8 s, then its boss
 --      room for 10 s, with an Exit and Continue in every third boss fight;
---   3. three Exits and Continues in a row.
+--   3. three Exits and Continues in a row;
+--   4. Womb II: Mom's Heart's room, the heart killed after a few seconds; then the player walks into the big chest it
+--      leaves, for the ending's video, the credits and the way back to the menu (no damage until the run ends).
 -- The Exits go through the pad: the script prints the presses ("isaac360 pad: ...", shims_input.cpp: pause, down to
 -- Exit Game, A, then A on the main menu's Continue), since the game's Lua runs only in a run. The game's own log and the
 -- runtime's memory lines show what each step cost. The player takes no damage until the end. Other difficulties are
 -- left alone. Appended to an overlay copy of the game's resources/scripts/main.lua in save/overlay.
 local isaac360Stress = RegisterMod("isaac360 stress test", 1)
-local stress = {updates = -1, step = 0, label = "", waiting = false, waitedFrom = 0, exits = 0}
+local stress = {updates = -1, step = 0, label = "", waiting = false, waitedFrom = 0, exits = 0, killing = 0,
+                killed = false}
 
 local function say(s)
     stress.label = s
@@ -144,8 +147,23 @@ end
 
 -- 3. three Exits and Continues in a row
 for _ = 1, 3 do step(150, nil, exit_and_continue) end
-step(150, "done: the run is yours (no more invulnerability)", nil)
-step(150, nil, function() stress.updates = -2 end)
+
+-- 4. Womb II: Mom's Heart (It Lives once it has died eleven times) dies a few seconds after the room is entered, and
+-- the player walks into the big chest it leaves: the ending's video, the credits and the way back to the menu
+local function heart_room()
+    local rooms = Game():GetLevel():GetRooms()
+    for i = 0, rooms.Size - 1 do
+        local d = rooms:Get(i)
+        if d and d.Data and d.Data.Type == RoomType.ROOM_BOSS then
+            say("Womb II: Mom's Heart's room (it dies in a few seconds)")
+            Game():ChangeRoom(d.SafeGridIndex)
+            return
+        end
+    end
+end
+step(150, "Womb II, for Mom's Heart and the ending", command("stage 8"))
+step(90, nil, heart_room)
+step(120, nil, function() stress.killing = 240 end)
 
 isaac360Stress:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, function(_, continued)
     if continued then
@@ -174,6 +192,22 @@ isaac360Stress:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
         say("Exit " .. stress.exits .. " did not happen: going on")
     end
     stress.updates = stress.updates + 1
+    if stress.killing > 0 then                      -- Mom's Heart's room: its enemies killed, the heart among them
+        stress.killing = stress.killing - 1
+        local alive = false
+        for _, e in ipairs(Isaac.GetRoomEntities()) do
+            if e:IsActiveEnemy(false) and e:IsVulnerableEnemy() then
+                if e:IsBoss() then stress.killed = true end
+                e:Kill()
+                alive = true
+            end
+        end
+        -- the scans stop once the heart is dead and nothing is left (each lists every entity, the gibs among them)
+        if stress.killed and not alive then stress.killing = 0 end
+        if stress.killing == 0 then
+            say("done: walk into the big chest for the ending (no damage until the run ends)")
+        end
+    end
     while stress.step <= #steps and steps[stress.step][1] <= stress.updates do
         local s = steps[stress.step]
         stress.step = stress.step + 1

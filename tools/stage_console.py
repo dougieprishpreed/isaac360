@@ -20,8 +20,9 @@ new run starts with a tour of the screen effects), --room-test tools/room_test.l
 Depths' room 420 three times: as it is, without its Nulls, without its fireplaces too; then large rooms of Downpour,
 Dross, the Burning Basement and the Flooded Caves, and a room of Gapers with a pill's bloom, Mama Mega!, Retro Vision
 and Wavy Cap), --stress-test tools/stress_test.lua (a new run on Hard plays itself for ~15 minutes: effects in a busy
-room, every floor's largest and boss rooms, Exits to the menu and Continues through the pad) to an overlay copy of the
-game's resources/scripts/main.lua in save/overlay; staging without any removes that copy.
+room, every floor's largest and boss rooms, Exits to the menu and Continues through the pad, then Mom's Heart killed
+on Womb II and the ending once the player opens the big chest) to an overlay copy of the game's
+resources/scripts/main.lua in save/overlay; staging without any removes that copy.
 Players get the same folder from tools/convert/360convert.py (360convert.exe) and their own default.xex.
 
 Copy the output folder to the console's drive and start default.xex from the dashboard of a console that runs
@@ -103,8 +104,8 @@ def main():
                     help="a new run on Hard visits busy rooms with and without effects, ~3 minutes "
                          "(tools/room_test.lua)")
     ap.add_argument('--stress-test', action='store_true',
-                    help='a new run on Hard plays itself for ~15 minutes: effects, every floor, Exits and Continues '
-                         '(tools/stress_test.lua)')
+                    help='a new run on Hard plays itself for ~15 minutes: effects, every floor, Exits and Continues, '
+                         "then Mom's Heart and the ending (tools/stress_test.lua)")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     count, copied, total = stage_game(args.out)

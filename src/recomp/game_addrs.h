@@ -9,8 +9,9 @@ namespace game {
 // (the transition F_82ee40, "[Frame %d] Starting room transition", at Game+0x1B83C as its callers pass it)
 const uint32_t kGamePtr = 0xc71678, kIntro = 0x1b83c, kIntroSprite = 0x38, kSpriteLoaded = 0x109;
 const uint32_t kSpriteLoad = 0x40bd50;
-// the game's own load time totals (ms): ANM2 loading and entity spawns (shims_gl.cpp's room lines)
-const uint32_t kAnm2Total = 0, kSpawnTotal = 0;
+// the game's own load time totals (ms, 64-bit; the low words are read): ANM2 loading and entity spawns (shims_gl.cpp's
+// room lines), printed at its shutdown as "Total ANM2 loading time" and "Total entity spawn time" (F_6f4180)
+const uint32_t kAnm2Total = 0xc79c40, kSpawnTotal = 0xc7b630;
 // the archive reader (hle_archive.cpp): the stream's vtable (KAGE::Filesys::ArchivedFile) and its Seek, its next
 // block, an entry's ISAAC keystream (seed, round, a block XORed) and miniz's tinfl_decompress
 const uint32_t kStreamVtable = 0xba05bc, kArchiveSeek = 0xa694a0, kArchiveNextBlock = 0xa68cf0;

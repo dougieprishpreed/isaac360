@@ -98,6 +98,10 @@ PATCHES = {
     # PATCHES_V175's 0x950730, the entry's own checksum stands in for the computed one
     0xa17d00: 'esi=RD32((uint32_t)(RD32((uint32_t)(ebp+0xfffff1c8u))+0x14u));goto L_a17d8b;',
 }
+# isaac-ng.exe's __security_check_cookie (cmp ecx,[__security_cookie]; jne report; ret) and the cookie: each of its
+# ~4,700 call sites tests the cookie inline and calls it only on a mismatch (a busy room's frame made ~2,400 such
+# calls, each a translated call for a compare)
+COOKIE_CHECK, COOKIE = 0xaef12b, 0xbf93b4
 # HOST_V175's entries at their Repentance+ addresses (game_addrs.h has the runtime's own): each function compared with
 # v1.7.5's (the same code but for register choices and its callees' addresses; the Mutex's ready flag is now bit 0)
 HOST = {
@@ -128,6 +132,12 @@ HOST = {
     0x98a040: 'hle_menu_render',              # the menu manager's render (it runs, the cull on around it)
     0x40a030: 'hle_menu_sprite_render',       # an ANM2 sprite's render (this ecx, position, two clamps; ret 12)
     0xa1bd80: 'hle_menu_text_draw',           # a font's string draw (font ecx, x xmm2, y xmm3; ret 0x24)
+    # the game's allocator and the shaders' uniform lookup (shims_crt.cpp): ~2,300 calls each a busy room's frame
+    0xa648b0: 'hle_game_alloc',               # allocate (cl 0, the size on the stack) or free (cl 1, the block edx)
+    0xa0f4c0: 'hle_game_new',                 # operator new (the size; cdecl)
+    0xa0f500: 'hle_game_delete',              # operator delete (the block; cdecl)
+    0xaef15c: 'hle_game_delete',              # sized operator delete (the block, its size; cdecl)
+    0xa15040: 'hle_uniform_find',             # a shader's uniform by name (this ecx, the name, a word; ret 8)
     # the videos on a host Theora decoder (hle_theora.cpp; all cdecl)
     0xadffc0: 'hle_theora_headerin',          # th_decode_headerin(info, tc, setup, op)
     0xade980: 'hle_theora_alloc',             # th_decode_alloc(info, setup)
@@ -847,6 +857,12 @@ class Fn:
                        for i in range(8) if m >> i & 1)
 
     def call_direct(self, va, ins, target):
+        if not TAG and target == COOKIE_CHECK:
+            # the stack check inline: the call only when the cookie differs (it then reports and stops)
+            return 'if(ecx!=RD32(0x%xu)){%s}' % (COOKIE, self.call_direct_plain(va, ins, target))
+        return self.call_direct_plain(va, ins, target)
+
+    def call_direct_plain(self, va, ins, target):
         ret = va + ins.len
         name = self.tr.func_name(target)
         site = self.site(va)
@@ -2081,7 +2097,7 @@ class Translator:
 
 
 PRELUDE = '''#include "x86.h"
-#define REGS() uint32_t eax=c->r[0],ecx=c->r[1],edx=c->r[2],ebx=c->r[3],esp=c->r[4],ebp=c->r[5],esi=c->r[6],edi=c->r[7];\\
+#define REGS() uint8_t* const mem_=g_mem;(void)mem_;uint32_t eax=c->r[0],ecx=c->r[1],edx=c->r[2],ebx=c->r[3],esp=c->r[4],ebp=c->r[5],esi=c->r[6],edi=c->r[7];\\
     uint8_t cf=c->cf,pf=c->pf,af=c->af,zf=c->zf,sf=c->sf,of=c->of;(void)cf;(void)pf;(void)af;(void)zf;(void)sf;(void)of
 #define SPILL() (c->r[0]=eax,c->r[1]=ecx,c->r[2]=edx,c->r[3]=ebx,c->r[4]=esp,c->r[5]=ebp,c->r[6]=esi,c->r[7]=edi,\\
     c->cf=cf,c->pf=pf,c->af=af,c->zf=zf,c->sf=sf,c->of=of)
@@ -2090,10 +2106,12 @@ PRELUDE = '''#include "x86.h"
 #ifndef X86_ENTER
 #define X86_ENTER(c, a) ((void)0)
 #endif
-#define REGSF() uint32_t eax=c->r[0],edx=c->r[2],ebx=c->r[3],ebp=c->r[5],esi=c->r[6],edi=c->r[7];\\
+#define REGSF() uint8_t* const mem_=g_mem;(void)mem_;uint32_t eax=c->r[0],edx=c->r[2],ebx=c->r[3],ebp=c->r[5],esi=c->r[6],edi=c->r[7];\\
     uint8_t cf=c->cf,pf=c->pf,af=c->af,zf=c->zf,sf=c->sf,of=c->of;(void)cf;(void)pf;(void)af;(void)zf;(void)sf;(void)of
 #define X86_RV(a, s) (((uint64_t)(uint32_t)(s) << 32) | x86_zext32(a))
 #define X86_CRV(c) X86_RV((c)->r[0], (c)->r[4])
+#undef X86_MEMBASE
+#define X86_MEMBASE mem_
 '''
 
 # An XMM register's canonical form is its two 64-bit halves as native integers (RDX/WRX), so narrower lanes are

@@ -394,7 +394,11 @@ void s_vsscanf(X86* c) {
 
 // ------------------------------------------------------------------------------------------------ heap
 void big_alloc_log(X86* c, uint32_t size) {
-    if (size >= (4u << 20)) recomp_log("alloc %u KB from %08x (heap %u MB)", size >> 10, RD32(c->r[4]), guest_heap_used() >> 20);
+    if (size < (4u << 20)) return;
+    recomp_log("alloc %u KB from %08x (heap %u MB)", size >> 10, RD32(c->r[4]), guest_heap_used() >> 20);
+    // ISAAC360_ALLOC_TRACE_MB=N (a diagnostic): the guest call stack of each allocation of N MB or more
+    static const uint32_t traceMb = getenv("ISAAC360_ALLOC_TRACE_MB") ? (uint32_t)atoi(getenv("ISAAC360_ALLOC_TRACE_MB")) : 0;
+    if (traceMb && size >= (traceMb << 20)) guest_backtrace(c);
 }
 // ISAAC360_HEAP_PROFILE=frame: live heap bytes by allocation site (the first three return addresses in
 // isaac-ng.exe found on the stack), written to build/recomp/heap_profile.txt at that presented frame
@@ -464,6 +468,49 @@ void s_free(X86* c) {
     guest_free(ARG(c, 0));
     RET_CDECL(c, 0);
 }
+// The game's allocator on the host (translate.py HOST). Every new and delete goes through F_a648b0 (cl: 0 allocate the
+// 64-bit size on the stack, 1 free the block in edx, 2 add a total; cdecl): it takes size + 4 bytes from malloc, keeps
+// the size in front of the block, and counts the bytes in a 64-bit total ([0xC7DE78] + 0x30, else 0xC7F618).
+// operator new (F_a0f4c0, cdecl size) and the deletes (F_a0f500: p, inside an SEH frame; F_aef15c: p and a size) call
+// it. A busy room's frame made ~2,300 such calls on the PC, each one through three or four translated frames, the
+// import's dispatch and the shims (console boot 44's Caves room: ~8% of its samples in malloc and free). Here each is
+// one host call. ISAAC360_HEAP_PROFILE, ISAAC360_HEAP_CHECK and ISAAC360_FAIL_IMAGE_LOAD keep the game's own path.
+namespace {
+int g_gameAllocHost = -1;                           // the host path allowed (none of the diagnostics above)
+bool game_alloc_host() {
+    if (g_gameAllocHost < 0)
+        g_gameAllocHost = !g_heapProfile && !guest_heap_checking() && !getenv("ISAAC360_FAIL_IMAGE_LOAD") &&
+                          !(getenv("ISAAC360_GAME_ALLOC") && !atoi(getenv("ISAAC360_GAME_ALLOC")));
+    return g_gameAllocHost != 0;
+}
+inline uint32_t game_alloc_total() { uint32_t g = RD32(0xc7de78); return g ? g + 0x30 : 0xc7f618; }
+// the 64-bit total plus (or minus) n
+inline void game_alloc_count(uint32_t n, bool add) {
+    uint32_t t = game_alloc_total();
+    uint64_t v = ((uint64_t)RD32(t + 4) << 32 | RD32(t)) + (add ? (uint64_t)n : (uint64_t)0 - n);
+    WR32(t, (uint32_t)v);
+    WR32(t + 4, (uint32_t)(v >> 32));
+}
+// a block of size bytes as F_a648b0 makes it (0: none, the game's own path then runs and reports the failure)
+uint32_t game_alloc(X86* c, uint32_t size) {
+    uint32_t total = size + 4;
+    if (total < size) return 0;
+    big_alloc_log(c, total);
+    uint32_t p = guest_malloc(total);
+    if (!p) return 0;
+    game_alloc_count(total, true);
+    WR32(p, total);
+    return p + 4;
+}
+void game_free(uint32_t q) {
+    if (!q) return;
+    uint32_t p = q - 4;
+    game_alloc_count(RD32(p), false);
+    hle_vorbis_freed(p);
+    guest_free(p);
+}
+}  // namespace
+
 void s_realloc(X86* c) {
     big_alloc_log(c, ARG(c, 1));
     if (g_heapProfile) profile_free(ARG(c, 0));
@@ -944,4 +991,73 @@ void crt_start_files(char* out, size_t size) {
     g_startFiles = false;
     snprintf(out, size, "%llu freads (%.0f ms in them), %llu fopens (%.0f ms)", (unsigned long long)g_startFreads,
              g_startFreadMs, (unsigned long long)g_startFopens, g_startFopenMs);
+}
+
+// ---- the game's allocator and uniform lookup on the host (translate.py HOST; the helpers above)
+// F_a648b0: mode cl, the block edx, the size as two words on the stack (plain ret)
+extern "C" int hle_game_alloc(X86* c) {
+    if (!game_alloc_host()) return 0;
+    main_chores(c);
+    const uint32_t esp = c->r[4];
+    switch (c->r[1] & 0xff) {
+    case 0: {
+        uint32_t lo = RD32(esp + 4), hi = RD32(esp + 8);
+        if (hi) lo = 0;                             // a size past 32 bits: the game asks for nothing (as F_a648b0)
+        uint32_t p = game_alloc(c, lo);
+        if (!p) return 0;
+        c->r[0] = p;
+        break;
+    }
+    case 1:
+        game_free(c->r[2]);
+        c->r[0] = 0;
+        break;
+    default:
+        return 0;
+    }
+    c->r[4] = esp + 4;
+    return 1;
+}
+// operator new (F_a0f4c0: the size on the stack, plain ret)
+extern "C" int hle_game_new(X86* c) {
+    if (!game_alloc_host()) return 0;
+    main_chores(c);
+    const uint32_t esp = c->r[4];
+    uint32_t p = game_alloc(c, RD32(esp + 4));
+    if (!p) return 0;
+    c->r[0] = p;
+    c->r[4] = esp + 4;
+    return 1;
+}
+// operator delete (F_a0f500: the block on the stack; F_aef15c: the block and its size; plain ret)
+extern "C" int hle_game_delete(X86* c) {
+    if (!game_alloc_host()) return 0;
+    main_chores(c);
+    const uint32_t esp = c->r[4];
+    game_free(RD32(esp + 4));
+    c->r[0] = 0;
+    c->r[4] = esp + 4;
+    return 1;
+}
+
+// A shader's uniform found by name (F_a15040, this ecx, the name on the stack and a word unused, ret 8): its entries
+// are 24 bytes from this+0x34 to this+0x38, a name pointer first and a word that must be 1; the entry, or 0. The game
+// sets each draw's uniforms by name (Colorize, ColorOffset, TextureSize...): ~2,300 lookups a busy room's frame,
+// each comparing names a byte at a time in translated code.
+extern "C" int hle_uniform_find(X86* c) {
+    const uint32_t self = c->r[1], esp = c->r[4], name = RD32(esp + 4);
+    const uint32_t begin = RD32(self + 0x34), end = RD32(self + 0x38);
+    const int32_t n = (int32_t)(end - begin) / 24;
+    uint32_t found = 0;
+    if (name < g_mem_size)
+        for (int32_t i = 0; i < n; ++i) {
+            const uint32_t e = begin + 24u * (uint32_t)i, key = RD32(e);
+            if (key < g_mem_size && !strcmp((const char*)g_mem + key, (const char*)g_mem + name) && RD32(e + 4) == 1) {
+                found = e;
+                break;
+            }
+        }
+    c->r[0] = found;
+    c->r[4] = esp + 12;
+    return 1;
 }
