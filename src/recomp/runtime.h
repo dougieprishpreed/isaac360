@@ -169,7 +169,8 @@ void shims_thread_exited(uint32_t handle, uint32_t code);
 uint32_t shims_thread_exit_code(uint32_t handle);   // GetExitCodeThread: STILL_ACTIVE (259) until it returns
 void hle_image_stats(uint64_t* hits, uint64_t* misses, uint64_t* hitBytes, size_t* bytes);   // hle_image.cpp
 // the texture packer's copy of an image file's first load (gl_vk.cpp): into the image cache
-void hle_image_store(const std::string& key, const std::shared_ptr<const std::vector<uint8_t> >& packed);
+void hle_image_store(const std::string& key, const std::shared_ptr<const std::vector<uint8_t> >& packed,
+                     bool alpha);
 void hle_image_trim_low();                 // the console short of memory: the image cache halves
 bool recomp_is_main_cpu(X86* c);           // the game's main thread (the first guest thread)
 uint64_t shims_main_lock_enters();         // critical sections the main thread entered so far

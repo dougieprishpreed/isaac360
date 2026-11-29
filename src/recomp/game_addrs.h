@@ -36,4 +36,8 @@ const uint32_t kManagerPtr = 0xc7169c, kLoadPictures = 0x4ae0c, kLoadCounter = 0
 // the worker object holds its flags at +0 (bit 1: stop), the queued count at +0x1C and the lock object at +0x20
 // (shims_kernel32.cpp's idle wait). 0: not in this version.
 const uint32_t kJobWorkerLockReturn = 0xa9e9b7;
+// the image cache (hle_image.cpp): KAGE::Graphics::ImagePng's vtable, the image's size setter (F_a12d50(w, h, w),
+// thiscall, ret 0xC), the game's typed allocator (F_a230b0(type, &size64), stdcall) and the decoder's settings byte
+// (4: premultiplied alpha, 8: sRGB textures); translate.py HOST hooks the decode (F_a64a50) and the upload (F_a69b30)
+const uint32_t kImagePngVtable = 0xb9ff84, kImageSetSize = 0xa12d50, kTypedAlloc = 0xa230b0, kDecoderSettings = 0xc798e4;
 }  // namespace game

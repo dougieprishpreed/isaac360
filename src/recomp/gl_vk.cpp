@@ -1836,6 +1836,7 @@ struct PackJob {
     std::shared_ptr<std::vector<uint8_t> > raw;
     std::vector<uint8_t> lz;
     std::string key;            // an image file's first load: the image cache gets a copy (hle_image_store)
+    bool alpha;                 // its pixels one byte a texel (Texture::alpha)
 };
 enum { PACK_HELD = 16 << 20 };
 std::mutex g_packLock;
@@ -1914,7 +1915,8 @@ void wait_for_packer(size_t limit, size_t adding) {
 // Past PACK_HELD the game's thread waits for the packer to catch up rather than packing itself: the packer runs on
 // another hardware thread beside the game's loading, where packing on the game's thread added every byte of a new
 // run's ~90 MB to that one frame (boot 20: 178 ms of glTexImage2D in the new run's 2.4 s frame).
-void pack_later(uint32_t name, Texture& t, std::vector<uint8_t>& rgba, const std::string& key = std::string()) {
+void pack_later(uint32_t name, Texture& t, std::vector<uint8_t>& rgba, const std::string& key = std::string(),
+                bool alpha = false) {
     collect_packed();
     t.gen = ++g_packGen;
     const size_t held = room_for(rgba.size()) ? (size_t)PACK_HELD : (size_t)PACK_HELD_SHORT;
@@ -1936,6 +1938,7 @@ void pack_later(uint32_t name, Texture& t, std::vector<uint8_t>& rgba, const std
     g_packQueue.back().gen = t.gen;
     g_packQueue.back().raw = t.raw;
     g_packQueue.back().key = key;
+    g_packQueue.back().alpha = alpha;
     g_packWake.notify_one();
 }
 
@@ -1949,7 +1952,7 @@ void collect_packed() {
     for (size_t i = 0; i < done.size(); ++i) {
         g_packHeld -= done[i].raw->size();
         if (!done[i].key.empty())                       // a first load: the image cache's copy
-            hle_image_store(done[i].key, std::make_shared<const std::vector<uint8_t> >(done[i].lz));
+            hle_image_store(done[i].key, std::make_shared<const std::vector<uint8_t> >(done[i].lz), done[i].alpha);
         std::map<uint32_t, Texture>::iterator it = g_textures.find(done[i].name);
         if (it == g_textures.end() || !it->second.raw || it->second.gen != done[i].gen) continue;
         Texture& t = it->second;
@@ -1995,6 +1998,7 @@ struct NextPixels {
     std::string key;
     std::shared_ptr<const std::vector<uint8_t> > packed;
     bool filled;                                    // the guest buffer holds the pixels too
+    bool alpha;                                     // the packed copy is one byte a texel (Texture::alpha)
     uint32_t frame;
 };
 NextPixels g_next;
@@ -2002,6 +2006,7 @@ struct Pooled {
     Image img;
     std::vector<uint8_t> lz;
     int lw, lh;
+    bool alpha;                                     // Texture::alpha
     uint32_t frame;                                 // when it went in
 };
 std::map<std::string, Pooled> g_reloadPool;
@@ -2044,11 +2049,14 @@ bool pool_put(Texture& t) {
     p.lz.swap(t.lz);                                // still counted in g_packedBytes
     p.lw = t.lw;
     p.lh = t.lh;
+    p.alpha = t.alpha;
     p.frame = gl_frame_count();
     g_poolBytes += p.img.bytes;
     pool_trim(pool_budget());
     return true;
 }
+
+bool alpha_texels(uint32_t pixels, uint32_t format, uint32_t type, int w, int h, std::vector<uint8_t>& out);
 
 // glTexImage2D given the pixels the image cache named: the file's pooled image, or the cache's packed copy (and
 // the pixels as they came, for the first draw). False: not those pixels (the guest buffer then holds them).
@@ -2098,27 +2106,35 @@ bool take_named(uint32_t name, Texture& t, uint32_t pixels, uint32_t format, uin
                            (unsigned long long)differ);
         }
         t.img = it->second.img;                     // the image as the file's last load left it
+        t.alpha = it->second.alpha;
         memset(&it->second.img, 0, sizeof(it->second.img));
         t.lz.swap(it->second.lz);
         t.packed = (uint32_t)t.lz.size();
         g_poolBytes -= t.img.bytes;
         g_reloadPool.erase(it);
         ++g_poolReused;
-        if (!next.packed) hle_image_store(next.key, std::make_shared<const std::vector<uint8_t> >(t.lz));
+        if (!next.packed) hle_image_store(next.key, std::make_shared<const std::vector<uint8_t> >(t.lz), t.alpha);
         return true;
     }
     if (!next.packed) {
-        // a first load: packed on the packer's thread like any upload, which hands the image cache its copy
+        // a first load: packed on the packer's thread like any upload, which hands the image cache its copy; white
+        // pixels with their alpha (the font pages) one byte a texel, as any upload's
         if (pixels >= g_mem_size || next.bytes > g_mem_size - pixels) return false;
-        std::vector<uint8_t> rgba(g_mem + pixels, g_mem + pixels + next.bytes);
-        pack_later(name, t, rgba, next.key);
+        std::vector<uint8_t> px;
+        if (alpha_texels(pixels, format, type, w, h, px)) {
+            t.alpha = true;
+        } else {
+            px.assign(g_mem + pixels, g_mem + pixels + next.bytes);
+        }
+        pack_later(name, t, px, next.key, t.alpha);
         return true;
     }
+    t.alpha = next.alpha;
     t.lz.assign(next.packed->begin(), next.packed->end());
     t.packed = (uint32_t)t.lz.size();
     g_packedBytes += t.lz.size();
     t.gen = ++g_packGen;
-    if (next.filled && next.bytes <= RAW_KEPT && room_for(next.bytes) && pixels < g_mem_size &&
+    if (next.filled && !next.alpha && next.bytes <= RAW_KEPT && room_for(next.bytes) && pixels < g_mem_size &&
         next.bytes <= g_mem_size - pixels) {
         // the first draw makes the image from these, as from the packer's kept ones (collect_packed)
         t.raw.reset(new std::vector<uint8_t>(g_mem + pixels, g_mem + pixels + next.bytes));
@@ -4181,7 +4197,8 @@ void gl_vk_work(GlVkWork* w) {
 }
 
 void gl_vk_next_pixels(uint32_t buf, uint32_t bytes, const std::string& key,
-                       const std::shared_ptr<const std::vector<uint8_t> >& packed, bool filled) {
+                       const std::shared_ptr<const std::vector<uint8_t> >& packed, bool filled, bool alpha) {
+    g_next.alpha = alpha;
     g_next.buf = buf;
     g_next.bytes = bytes;
     g_next.key = key;

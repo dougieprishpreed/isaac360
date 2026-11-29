@@ -1,65 +1,94 @@
-// Decoded images kept across loads (translate.py HOST). isaac-ng.exe loads each PNG through an image's load-from-file
-// (0x98cd10: open the archive entry, decode it with libpng in 0x98ced0, then the image's own finishing virtual), and
-// the game frees and loads the same images again at every room and floor: 5-14 MB of pixels a door, decoded a byte
-// at a time (inflate, unfilter), the most of a console door's pause. The first load of a file runs the game's code;
-// at its pixel hand-off (0x99d030, which makes the GL texture and frees the buffer) the pixels and the image's
-// fields go into a cache, packed (lz.h). A later load of the same file sets the same fields, fills a buffer from the
-// game's own allocator and calls the hand-off and the finishing virtual as the game's code does, without opening,
-// reading or decoding the file. Palette images (whose palette goes to another virtual) are left to the game.
-// ISAAC360_IMAGE_CACHE=MB sets the cache's size (default 24; 0 turns it off). ISAAC360_IMAGE_CHECK=1 decodes every
-// load as the game does and compares a cached file's pixels and fields with the fresh decode (logged when they differ).
-// With the console's GL layer (gl_vk.cpp) an RGBA image's packed copy goes to its texture as it is: a cached load
-// leaves the game's buffer unwritten (the hand-off only gives it to glTexImage2D and frees it), and the texture takes
-// the file's earlier image or this copy (gl_vk_next_pixels).
+// Decoded images kept across loads, and the large alpha ones (the TeamMeatEx font pages) kept on the drive too
+// (translate.py HOST). Repentance+ loads a PNG through KAGE::Graphics::ImagePng (vtable 0xB9FF84): F_a118d0 finds or
+// makes the image and opens the file's stream (F_a178d0), and the image's decode (slot 14, F_a64a50: this ecx, the
+// stream and a word on the stack, ret 8) reads it with libpng, sets the image's size (F_a12d50(w, h, w): the size at
+// +0x10/+0x14, the texture's powers of two at +0x18/+0x1C, their ratios at +0x20/+0x24), its format (+0x28: 8 RGBA,
+// 6 RGB, 0 a palette's indices), takes a buffer from the game's allocator (F_a230b0(2, &size64)), fills it,
+// premultiplies, and hands it to the upload (slot 22, F_a69b30(&buf): glTexImage2D of +0x18 x +0x1C, the buffer freed
+// by F_a23160). v1.7.5's cache hooked that version's load-from-file and was never ported: every image decoded again
+// at every load (a door's 5-14 MB of pixels), and the font pages, 21 MB of PNG and 151 MB of RGBA, at every start-up.
+// A decode's stream is the archive's ArchivedFile; its entry (+0xC) holds the file's two name hashes (+4, +8), size
+// (+0x10) and checksum (+0x14): the key, with the decoder's settings byte (0xC798E4: premultiplied alpha, sRGB).
+//   A miss: the game decodes; at its upload (hle_image_upload) the buffer is named for gl_vk, which packs the pixels
+//     (one byte a texel when they are white with their alpha) and hands the cache its copy (hle_image_store).
+//   A hit: the image's size and format set as the decode sets them, a buffer from the same allocator, the upload
+//     called with the texture given the packed copy (the buffer left unwritten): no reading, inflating, unfiltering
+//     or premultiplying. Palette and RGB images (no named path in gl_vk) are left to the game.
+// Alpha copies of DISK_MIN bytes or more also go to the save folder's imagecache/ (a host thread writes them) and a
+// later start-up loads them from there before anything else. ISAAC360_IMAGE_CACHE=MB sets the memory cache (default
+// 16, 0: off, the drive's too); ISAAC360_IMAGE_DISK=0 leaves the drive out; ISAAC360_IMAGE_CHECK=1 decodes every load
+// as the game does and compares the pixels and the image's fields with the cached copy (logged when they differ).
 #include "runtime.h"
+#include "game_addrs.h"
 #include "gl_vk.h"
 #include "lz.h"
-#include <ctype.h>
-#include <memory>
-#include <mutex>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#if defined(_WIN32)
+#include <direct.h>
+#include <io.h>
+#else
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 uint32_t gl_frame_count();                          // shims_gl.cpp
 
 namespace {
+const uint32_t kImagePngVtable = game::kImagePngVtable, kSetSize = game::kImageSetSize, kTypedAlloc = game::kTypedAlloc;
+const uint32_t kSettings = game::kDecoderSettings, kStreamVtable = game::kStreamVtable;
+enum { DISK_MIN = 1u << 20, FORMAT_RGBA = 8 };
+
 struct CachedImage {
-    uint16_t w, h, pw, ph;                          // the image's +80h..+86h: size and padded size
-    uint32_t bpp, format;                           // +88h: bytes a pixel; +18h: 1 RGB, 2 RGBA
-    std::shared_ptr<const std::vector<uint8_t> > packed;   // pw * ph * bpp bytes, packed (shared with gl_vk)
+    uint32_t w, h, tw, th, fmt;                     // the image's +0x10, +0x14, +0x18, +0x1C, +0x28 after its decode
+    uint32_t ratioX, ratioY;                        // +0x20, +0x24 (the check)
+    bool alpha;                                     // the packed copy is one byte a texel
+    std::shared_ptr<const std::vector<uint8_t> > packed;
     uint32_t lastUse;
 };
 
-// an image whose packed copy its texture can take: RGBA, on the console's GL layer
-bool named(const CachedImage& img) { return img.format == 2 && img.bpp == 4 && gl_vk_enabled(); }
 std::mutex g_lock;
 std::unordered_map<std::string, CachedImage> g_cache;
-std::unordered_map<uint32_t, std::string> g_loading;    // image -> the key its load-from-file is decoding
-std::unordered_map<std::string, CachedImage> g_pending; // decoded, waiting for the texture packer's copy
+std::unordered_map<uint32_t, std::string> g_decoding;   // image -> its key, from a missed decode to its upload
+std::unordered_map<std::string, CachedImage> g_pending; // uploaded, waiting for the texture packer's copy
+std::set<std::string> g_onDisk;                     // keys with a file in imagecache/ (listed at the first decode)
+bool g_diskListed = false;
 int g_check = -1;
 uint64_t g_checked = 0, g_differ = 0;
 size_t g_bytes = 0;
 bool g_replaying = false;
-uint64_t g_hits = 0, g_misses = 0, g_hitBytes = 0;
+uint64_t g_hits = 0, g_misses = 0, g_hitBytes = 0, g_diskHits = 0, g_diskWrites = 0;
 
 size_t budget() {
-    static const long mb = getenv("ISAAC360_IMAGE_CACHE") ? atol(getenv("ISAAC360_IMAGE_CACHE")) : 24;
+    static const long mb = getenv("ISAAC360_IMAGE_CACHE") ? atol(getenv("ISAAC360_IMAGE_CACHE")) : 16;
     return mb > 0 ? (size_t)mb << 20 : 0;
 }
+bool disk_on() {
+    static const bool on = budget() && (!getenv("ISAAC360_IMAGE_DISK") || atoi(getenv("ISAAC360_IMAGE_DISK")) != 0);
+    return on;
+}
+bool checking() {
+    if (g_check < 0) g_check = getenv("ISAAC360_IMAGE_CHECK") && atoi(getenv("ISAAC360_IMAGE_CHECK")) ? 1 : 0;
+    return g_check != 0;
+}
 
-// the path as the game's file lookups take it, with the settings the decoder reads (premultiplied alpha, its gamma
-// table, texture scaling): a change of them decodes again
-std::string key_of(uint32_t pathAddr) {
-    std::string k = guest_str(pathAddr, 512);
-    for (size_t i = 0; i < k.size(); ++i) k[i] = k[i] == '\\' ? '/' : (char)tolower((unsigned char)k[i]);
-    if (k.empty()) return k;
-    k += '|';
-    k += (char)('0' + RD8(0xbc9afa));
-    k += (char)('0' + RD8(0xba3b3f));
-    k += (char)('0' + RD8(0xba3b40));
+// the decode's stream's file: "h1h2-size-checksum-settings", or empty (not an archive's entry)
+std::string key_of(uint32_t stream) {
+    if (!stream || stream + 16 > g_mem_size || RD32(stream) != kStreamVtable) return std::string();
+    uint32_t entry = RD32(stream + 0xc);
+    if (!entry || entry + 0x18 > g_mem_size) return std::string();
+    char k[64];
+    snprintf(k, sizeof(k), "%08x%08x-%08x-%08x-%02x", RD32(entry + 4), RD32(entry + 8), RD32(entry + 0x10),
+             RD32(entry + 0x14), RD8(kSettings));
     return k;
 }
 
@@ -73,181 +102,298 @@ void trim(size_t keep) {
         g_cache.erase(oldest);
     }
 }
+
+// ---- the drive's copies: imagecache/<key>.i360, "I360IMG1", w, h, tw, th, fmt, ratioX, ratioY, alpha, the packed bytes
+const char kMagic[8] = {'I', '3', '6', '0', 'I', 'M', 'G', '1'};
+std::string disk_dir() { return recomp_config().saveDir + "/imagecache"; }
+
+void disk_list() {
+    if (g_diskListed) return;
+    g_diskListed = true;
+    std::string dir = disk_dir();
+#if defined(_WIN32)
+    std::string pattern = dir + "/*.i360";
+    struct _finddata_t fd;
+    intptr_t h = _findfirst(pattern.c_str(), &fd);
+    if (h == -1) return;
+    do {
+        std::string n = fd.name;
+        g_onDisk.insert(n.substr(0, n.size() - 5));
+    } while (_findnext(h, &fd) == 0);
+    _findclose(h);
+#else
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    while (dirent* e = readdir(d)) {
+        std::string n = e->d_name;
+        if (n.size() > 5 && n.compare(n.size() - 5, 5, ".i360") == 0) g_onDisk.insert(n.substr(0, n.size() - 5));
+    }
+    closedir(d);
+#endif
+}
+
+bool read_whole(const std::string& path, std::vector<uint8_t>& out) {
+#if defined(_WIN32)
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    _fseeki64(f, 0, SEEK_END);
+    long long n = _ftelli64(f);
+    _fseeki64(f, 0, SEEK_SET);
+    out.resize(n > 0 ? (size_t)n : 0);
+    bool ok = n > 0 && fread(&out[0], 1, out.size(), f) == out.size();
+    fclose(f);
+    return ok;
+#else
+    // one request for the whole file: newlib's stdio reads a USB drive 1 KB a request (xsdk stdio notes)
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    off_t n = lseek(fd, 0, SEEK_END);
+    out.resize(n > 0 ? (size_t)n : 0);
+    bool ok = n > 0 && pread(fd, &out[0], out.size(), 0) == (ssize_t)out.size();
+    close(fd);
+    return ok;
+#endif
+}
+
+bool disk_load(const std::string& key, CachedImage& img) {
+    std::vector<uint8_t> f;
+    if (!read_whole(disk_dir() + "/" + key + ".i360", f) || f.size() < 8 + 4 * 8 || memcmp(&f[0], kMagic, 8))
+        return false;
+    uint32_t v[8];
+    for (int i = 0; i < 8; ++i) v[i] = (uint32_t)f[8 + 4 * i] | (uint32_t)f[9 + 4 * i] << 8 |
+                                        (uint32_t)f[10 + 4 * i] << 16 | (uint32_t)f[11 + 4 * i] << 24;
+    img.w = v[0];
+    img.h = v[1];
+    img.tw = v[2];
+    img.th = v[3];
+    img.fmt = v[4];
+    img.ratioX = v[5];
+    img.ratioY = v[6];
+    img.alpha = v[7] != 0;
+    img.packed = std::make_shared<const std::vector<uint8_t> >(f.begin() + 40, f.end());
+    img.lastUse = gl_frame_count();
+    return true;
+}
+
+struct DiskWrite {
+    std::string path;
+    std::vector<uint8_t> bytes;
+};
+void disk_writer(void* arg) {
+    DiskWrite* w = (DiskWrite*)arg;
+    std::string tmp = w->path + ".part";
+#if defined(_WIN32)
+    _mkdir(disk_dir().c_str());
+    FILE* f = fopen(tmp.c_str(), "wb");
+    bool ok = f && fwrite(&w->bytes[0], 1, w->bytes.size(), f) == w->bytes.size();
+    if (f) fclose(f);
+    if (ok) {
+        remove(w->path.c_str());
+        ok = rename(tmp.c_str(), w->path.c_str()) == 0;
+    }
+#else
+    mkdir(disk_dir().c_str(), 0777);
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    bool ok = fd >= 0 && write(fd, &w->bytes[0], w->bytes.size()) == (ssize_t)w->bytes.size();
+    if (fd >= 0) close(fd);
+    if (ok) ok = rename(tmp.c_str(), w->path.c_str()) == 0;
+#endif
+    if (!ok) recomp_log("image cache: %s not written", w->path.c_str());
+    delete w;
+}
+
+// a large alpha copy to the drive, written on a thread of its own (the lock held)
+void disk_store(const std::string& key, const CachedImage& img) {
+    if (!disk_on() || !img.alpha || img.packed->size() < DISK_MIN || g_onDisk.count(key)) return;
+    g_onDisk.insert(key);
+    DiskWrite* w = new DiskWrite;
+    w->path = disk_dir() + "/" + key + ".i360";
+    w->bytes.assign(kMagic, kMagic + 8);
+    const uint32_t v[8] = {img.w, img.h, img.tw, img.th, img.fmt, img.ratioX, img.ratioY, img.alpha ? 1u : 0u};
+    for (int i = 0; i < 8; ++i)
+        for (int k = 0; k < 4; ++k) w->bytes.push_back((uint8_t)(v[i] >> (8 * k)));
+    w->bytes.insert(w->bytes.end(), img.packed->begin(), img.packed->end());
+    ++g_diskWrites;
+    recomp_log("image cache: %s to the drive (%ux%u, %u KB packed)", key.c_str(), img.tw, img.th,
+               (unsigned)(img.packed->size() >> 10));
+    host_thread_start(disk_writer, w, 64u << 10);
+}
+
+// the cached copy's pixels against the guest buffer's fresh ones (ISAAC360_IMAGE_CHECK)
+bool same_pixels(const CachedImage& img, uint32_t buf) {
+    size_t n = (size_t)img.tw * img.th;
+    std::vector<uint8_t> px(img.alpha ? n : n * 4);
+    if (!lz_decompress(&(*img.packed)[0], img.packed->size(), &px[0], px.size())) return false;
+    if (buf >= g_mem_size || n * 4 > g_mem_size - buf) return false;
+    const uint8_t* g = g_mem + buf;
+    if (!img.alpha) return !memcmp(&px[0], g, n * 4);
+    for (size_t i = 0; i < n; ++i)
+        if (g[4 * i] != px[i] || g[4 * i + 1] != px[i] || g[4 * i + 2] != px[i] || g[4 * i + 3] != px[i]) return false;
+    return true;
+}
 }  // namespace
 
-// the image's load-from-file (thiscall, the path on the stack, ret 4): a cached file's image made without the file
-extern "C" int hle_image_load(X86* c) {
-    if (!budget()) return 0;
-    uint32_t self = c->r[1], esp = c->r[4], path = RD32(esp + 4);
-    std::string key = key_of(path);
+// ImagePng's decode (F_a64a50: this ecx, the stream, a word; ret 8): a cached file's image made without the file
+extern "C" int hle_image_decode(X86* c) {
+    if (!budget() || !gl_vk_enabled()) return 0;    // a hit leaves the buffer unwritten: gl_vk's named textures only
+    const uint32_t self = c->r[1], esp = c->r[4], stream = RD32(esp + 4);
+    if (!self || RD32(self) != kImagePngVtable) return 0;
+    const std::string key = key_of(stream);
+    {
+        // an earlier image at this address whose decode never reached its upload (an error) leaves no key behind
+        std::lock_guard<std::mutex> l(g_lock);
+        g_decoding.erase(self);
+    }
     if (key.empty()) return 0;
-    CachedImage img;
+    CachedImage img = CachedImage();
+    bool have = false, fromDisk = false;
     {
         std::lock_guard<std::mutex> l(g_lock);
         std::unordered_map<std::string, CachedImage>::iterator it = g_cache.find(key);
-        if (g_check < 0) g_check = getenv("ISAAC360_IMAGE_CHECK") ? 1 : 0;
-        if (it == g_cache.end() || g_check) {
-            g_loading[self] = key;
-            ++g_misses;
-            return 0;
+        if (it != g_cache.end()) {
+            it->second.lastUse = gl_frame_count();
+            img = it->second;
+            have = true;
+        } else if (disk_on()) {
+            disk_list();
+            fromDisk = g_onDisk.count(key) != 0;
         }
-        it->second.lastUse = gl_frame_count();
-        img = it->second;
     }
-    uint32_t size = (uint32_t)img.pw * img.ph * img.bpp;
-    // the decoder's buffer: its allocator (0x9863b0 on the pool at 0xbc3fc8, a 64-bit size)
-    c->r[1] = 0xbc3fc8;
-    uint32_t sizeArgs[2] = {size, 0};
-    uint32_t buf = guest_call(c, 0x9863b0, 2, sizeArgs, true);
-    bool give = named(img);                         // the texture takes the packed copy: the buffer stays unwritten
-    if (!buf || buf >= g_mem_size || size > g_mem_size - buf ||
-        (!give && !lz_decompress(&(*img.packed)[0], img.packed->size(), g_mem + buf, size))) {
+    if (!have && fromDisk) {
+        have = disk_load(key, img);
+        std::lock_guard<std::mutex> l(g_lock);
+        if (have) ++g_diskHits;
+        else g_onDisk.erase(key);                   // unreadable: decoded and written again
+        recomp_log("image cache: %s %s from the drive (%ux%u, %u KB packed)", key.c_str(), have ? "loaded" : "unreadable",
+                   img.tw, img.th, have ? (unsigned)(img.packed->size() >> 10) : 0u);
+    }
+    if (!have || checking()) {
+        std::lock_guard<std::mutex> l(g_lock);
+        g_decoding[self] = key;
+        ++g_misses;
+        return 0;
+    }
+    // as the decode: the size, the format, the buffer (F_a230b0(2, &size64)), the upload with the buffer's pointer;
+    // slots below the stack for the size and the buffer, the calls below them
+    c->r[4] = esp - 64;
+    c->r[1] = self;
+    const uint32_t sizeArgs[3] = {img.w, img.h, img.w};
+    uint32_t ok = guest_call(c, kSetSize, 3, sizeArgs, true) & 0xff;
+    if (!ok || RD32(self + 0x18) != img.tw || RD32(self + 0x1c) != img.th) {
+        c->r[4] = esp;
         c->r[1] = self;
-        return 0;                                   // the game's code (an unfreed buffer at worst)
+        return 0;                                   // the game's decode sets them again
     }
-    WR16(self + 0x80, img.w);
-    WR16(self + 0x82, img.h);
-    WR16(self + 0x84, img.pw);
-    WR16(self + 0x86, img.ph);
-    WR32(self + 0x88, img.bpp);
-    WR32(self + 0x18, img.format);
-    // the hand-off takes a pointer to the buffer's pointer: a slot below the stack
-    c->r[4] = esp - 16;
+    WR32(self + 0x28, img.fmt);
+    const uint32_t bytes = img.tw * img.th * 4;
+    WR32(esp - 32, bytes);
+    WR32(esp - 28, 0);
+    const uint32_t allocArgs[2] = {2, esp - 32};
+    uint32_t buf = guest_call(c, kTypedAlloc, 2, allocArgs, true);
+    if (!buf || buf >= g_mem_size || bytes > g_mem_size - buf) {
+        c->r[4] = esp;
+        c->r[1] = self;
+        return 0;
+    }
     WR32(esp - 16, buf);
-    uint32_t slotArg[1] = {esp - 16};
-    c->r[1] = self;
     g_replaying = true;
-    if (give) gl_vk_next_pixels(buf, size, key, img.packed, false);
-    guest_call(c, 0x99d030, 1, slotArg, true);
-    if (give) gl_vk_next_pixels(0, 0, std::string(), std::shared_ptr<const std::vector<uint8_t> >(), false);
-    g_replaying = false;
-    c->r[4] = esp;
-    // then as 0x98cd10 goes on: the image's name (0x94fb90 on 0xba3bd0) in place of any before, its finishing virtual
-    uint32_t old = RD32(self + 0x3c);
-    if (old) {
-        uint32_t oldArg[1] = {old};
-        guest_call(c, 0x9cd2d5, 1, oldArg, false);
-        WR32(self + 0x3c, 0);
-    }
-    c->r[1] = 0xba3bd0;
-    uint32_t pathArg[1] = {path};
-    WR32(self + 0x3c, guest_call(c, 0x94fb90, 1, pathArg, true));
+    gl_vk_next_pixels(buf, bytes, key, img.packed, false, img.alpha);
     c->r[1] = self;
-    uint32_t ok = guest_call(c, RD32(RD32(self) + 0x6c), 0, 0, true) & 0xff;
+    const uint32_t slotArg[1] = {esp - 16};
+    ok = guest_call(c, RD32(RD32(self) + 0x58), 1, slotArg, true) & 0xff;
+    gl_vk_next_pixels(0, 0, std::string(), std::shared_ptr<const std::vector<uint8_t> >(), false);
+    g_replaying = false;
     {
         std::lock_guard<std::mutex> l(g_lock);
         ++g_hits;
-        g_hitBytes += size;
+        g_hitBytes += bytes;
     }
-    c->r[0] = ok;
-    c->r[4] = esp + 8;                              // the return address and the path
+    c->r[0] = (c->r[0] & ~0xffu) | (ok ? 1u : 0u);
+    c->r[4] = esp + 12;                             // the return address and the two words
     return 1;
 }
 
-// the pixel hand-off (thiscall, a pointer to the buffer's pointer): from the decoder's call (return 0x98d5fb) during
-// a load-from-file that missed, the pixels and fields go into the cache; the game's code always runs
-extern "C" int hle_image_pixels(X86* c) {
-    if (g_replaying || !budget()) return 0;
-    uint32_t self = c->r[1], esp = c->r[4];
-    if (RD32(esp) != 0x98d5fbu) return 0;
+// the upload (F_a69b30: this ecx, the buffer's pointer's address; ret 4): a missed decode's pixels named for the
+// texture, whose packing hands the cache its copy; the game's code always runs
+extern "C" int hle_image_upload(X86* c) {
+    if (g_replaying || !budget() || !gl_vk_enabled()) return 0;
+    const uint32_t self = c->r[1], esp = c->r[4];
     std::string key;
     {
         std::lock_guard<std::mutex> l(g_lock);
-        std::unordered_map<uint32_t, std::string>::iterator it = g_loading.find(self);
-        if (it == g_loading.end()) return 0;
+        std::unordered_map<uint32_t, std::string>::iterator it = g_decoding.find(self);
+        if (it == g_decoding.end()) return 0;
         key.swap(it->second);
-        g_loading.erase(it);
+        g_decoding.erase(it);
     }
     CachedImage img;
-    img.w = RD16(self + 0x80);
-    img.h = RD16(self + 0x82);
-    img.pw = RD16(self + 0x84);
-    img.ph = RD16(self + 0x86);
-    img.bpp = RD32(self + 0x88);
-    img.format = RD32(self + 0x18);
-    if ((img.format != 1 && img.format != 2) || img.bpp < 3 || img.bpp > 4) return 0;
-    uint32_t buf = RD32(RD32(esp + 4)), size = (uint32_t)img.pw * img.ph * img.bpp;
-    if (!buf || buf >= g_mem_size || size > g_mem_size - buf || size > budget() * 4) return 0;
-    if (named(img) && g_check > 0) {
-        // the check: this fresh decode against the copy the texture packer gave the cache (unpacked and compared)
-        std::shared_ptr<const std::vector<uint8_t> > had;
-        bool fields = false;
+    img.w = RD32(self + 0x10);
+    img.h = RD32(self + 0x14);
+    img.tw = RD32(self + 0x18);
+    img.th = RD32(self + 0x1c);
+    img.ratioX = RD32(self + 0x20);
+    img.ratioY = RD32(self + 0x24);
+    img.fmt = RD32(self + 0x28);
+    img.alpha = false;
+    img.lastUse = gl_frame_count();
+    const uint32_t buf = RD32(RD32(esp + 4)), bytes = img.tw * img.th * 4;
+    if (img.fmt != FORMAT_RGBA || !buf || buf >= g_mem_size || bytes > g_mem_size - buf || bytes > budget() * 4 ||
+        !img.tw || !img.th)
+        return 0;
+    if (checking()) {
+        // this fresh decode against the cached copy (the memory's or the drive's)
+        CachedImage had;
+        bool have = false;
         {
             std::lock_guard<std::mutex> l(g_lock);
             std::unordered_map<std::string, CachedImage>::iterator old = g_cache.find(key);
             if (old != g_cache.end()) {
-                const CachedImage& o = old->second;
-                fields = o.w == img.w && o.h == img.h && o.pw == img.pw && o.ph == img.ph && o.bpp == img.bpp &&
-                         o.format == img.format;
-                had = o.packed;
+                had = old->second;
+                have = true;
+            } else if (g_onDisk.count(key)) {
+                have = disk_load(key, had);
             }
         }
-        if (had) {
-            std::vector<uint8_t> pixels(size);
-            bool same = fields && lz_decompress(&(*had)[0], had->size(), &pixels[0], size) &&
-                        !memcmp(&pixels[0], g_mem + buf, size);
+        if (have) {
+            bool fields = had.w == img.w && had.h == img.h && had.tw == img.tw && had.th == img.th &&
+                          had.fmt == img.fmt && had.ratioX == img.ratioX && had.ratioY == img.ratioY;
+            bool same = fields && same_pixels(had, buf);
+            std::lock_guard<std::mutex> l(g_lock);
             ++g_checked;
             if (!same && ++g_differ <= 20)
-                recomp_log("image check: %s differs from its cached copy (%ux%u, %u a pixel)", key.c_str(), img.w,
-                           img.h, img.bpp);
-            if (g_checked % 200 == 0)
+                recomp_log("image check: %s %s (%ux%u, %s)", key.c_str(), fields ? "pixels differ" : "fields differ",
+                           img.tw, img.th, had.alpha ? "alpha" : "RGBA");
+            if (g_checked % 200 == 0 || g_checked < 4)
                 recomp_log("image check: %llu loads compared, %llu differ", (unsigned long long)g_checked,
                            (unsigned long long)g_differ);
         }
     }
-    if (named(img)) {
-        // the texture's packing (gl_vk.cpp's packer thread) packs these pixels anyway and hands the cache its copy
-        // (hle_image_store): packing them here as well took the game's thread through every first load
-        img.lastUse = gl_frame_count();
-        {
-            std::lock_guard<std::mutex> l(g_lock);
-            g_pending[key] = img;
-        }
-        gl_vk_next_pixels(buf, size, key, std::shared_ptr<const std::vector<uint8_t> >(), true);
-        return 0;
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        g_pending[key] = img;
     }
-    std::shared_ptr<std::vector<uint8_t> > packed(new std::vector<uint8_t>());
-    lz_compress(g_mem + buf, size, *packed);
-    img.packed = packed;
-    img.lastUse = gl_frame_count();
-    if (named(img)) gl_vk_next_pixels(buf, size, key, img.packed, true);   // the hand-off's texture packs no copy
-    std::lock_guard<std::mutex> l(g_lock);
-    std::unordered_map<std::string, CachedImage>::iterator old = g_cache.find(key);
-    if (g_check > 0 && old != g_cache.end()) {
-        const CachedImage& o = old->second;
-        bool same = o.w == img.w && o.h == img.h && o.pw == img.pw && o.ph == img.ph && o.bpp == img.bpp &&
-                    o.format == img.format && *o.packed == *img.packed;
-        ++g_checked;
-        if (!same && ++g_differ <= 20)
-            recomp_log("image check: %s differs from its cached copy (%ux%u, %u a pixel)", key.c_str(), img.w, img.h,
-                       img.bpp);
-        if (g_checked % 200 == 0)
-            recomp_log("image check: %llu loads compared, %llu differ", (unsigned long long)g_checked,
-                       (unsigned long long)g_differ);
-    }
-    if (old != g_cache.end()) {
-        g_bytes -= old->second.packed->size();
-        g_cache.erase(old);
-    }
-    g_bytes += img.packed->size();
-    g_cache[key] = std::move(img);
-    trim(budget());
+    gl_vk_next_pixels(buf, bytes, key, std::shared_ptr<const std::vector<uint8_t> >(), true);
     return 0;
 }
 
-// the texture packer's copy of a first load's pixels (gl_vk.cpp collect_packed, on the game's thread): into the cache
-void hle_image_store(const std::string& key, const std::shared_ptr<const std::vector<uint8_t> >& packed) {
+// the texture packer's copy of a first load's pixels (gl_vk.cpp, on the game's thread): into the cache, and a large
+// alpha one to the drive
+void hle_image_store(const std::string& key, const std::shared_ptr<const std::vector<uint8_t> >& packed, bool alpha) {
     std::lock_guard<std::mutex> l(g_lock);
     std::unordered_map<std::string, CachedImage>::iterator p = g_pending.find(key);
     if (p == g_pending.end()) return;
     CachedImage img = p->second;
     g_pending.erase(p);
     img.packed = packed;
+    img.alpha = alpha;
+    disk_store(key, img);
     std::unordered_map<std::string, CachedImage>::iterator old = g_cache.find(key);
     if (old != g_cache.end()) {
         g_bytes -= old->second.packed->size();
         g_cache.erase(old);
     }
+    // the drive's copies are read from there again, and the memory keeps the smaller ones
+    if (g_onDisk.count(key) || packed->size() > budget() / 2) return;
     g_bytes += packed->size();
     g_cache[key] = std::move(img);
     trim(budget());

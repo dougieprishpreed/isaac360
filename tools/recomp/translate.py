@@ -138,6 +138,9 @@ HOST = {
     0xa0f500: 'hle_game_delete',              # operator delete (the block; cdecl)
     0xaef15c: 'hle_game_delete',              # sized operator delete (the block, its size; cdecl)
     0xa15040: 'hle_uniform_find',             # a shader's uniform by name (this ecx, the name, a word; ret 8)
+    # the image cache (hle_image.cpp): KAGE::Graphics::ImagePng's decode and its upload
+    0xa64a50: 'hle_image_decode',             # decode (this ecx, the stream, a word; ret 8)
+    0xa69b30: 'hle_image_upload',             # upload (this ecx, the buffer's pointer's address; ret 4)
     # the videos on a host Theora decoder (hle_theora.cpp; all cdecl)
     0xadffc0: 'hle_theora_headerin',          # th_decode_headerin(info, tc, setup, op)
     0xade980: 'hle_theora_alloc',             # th_decode_alloc(info, setup)
