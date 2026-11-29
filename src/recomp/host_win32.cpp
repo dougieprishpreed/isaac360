@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <atomic>
 #include <string>
 
 void shims_register_all();
@@ -93,6 +94,37 @@ static bool decommit_memory(uint8_t* base, uint32_t offset, uint32_t size) {
     return true;
 }
 static uint32_t short_of_memory() { return 16u << 20; }
+// ISAAC360_FREE_LIMIT_MB=N: the console's free memory as the GL layer and the frame lines see it (g_hostFreeMemory):
+// N MB less the guest memory committed (with ISAAC360_GIVE_BACK=1, else the heap in use), the images and the packed
+// and raw pixels the GL layer holds on the host, the parts that a load moves (console boot 38: the menu's load after
+// a run took the console's free memory to none in the host heap)
+extern uint32_t (*g_hostFreeMemory)();               // shims_gl.cpp
+uint64_t gl_vk_packed_bytes();                       // gl_vk.cpp
+// The console's emergency reserve (host_xsdk.cpp) as a count against that free memory, and ISAAC360_RESERVE_TEST=F:
+// the watchdog's thread gives it away once frame F is reached, as an allocation on another thread that found no
+// memory would (the GL layer's safe points then make room and take it back)
+static std::atomic<bool> g_pcReserveHeld(true);
+static std::atomic<uint32_t> g_pcReserveUses(0);
+static uint32_t pc_free_memory() {
+    static const uint64_t limit = (uint64_t)atoi(getenv("ISAAC360_FREE_LIMIT_MB")) << 20;
+    uint64_t used = (g_committedGuest ? g_committedGuest : guest_heap_used()) + gl_vk_image_bytes() + gl_vk_packed_bytes() +
+                    (g_pcReserveHeld.load() ? 8u << 20 : 0);
+    return used < limit ? (uint32_t)(limit - used) : 0;
+}
+static bool pc_reserve_release() {
+    if (!g_pcReserveHeld.exchange(false)) return false;
+    g_pcReserveUses.fetch_add(1);
+    return true;
+}
+static int pc_reserve_take() {
+    if (g_pcReserveHeld.load()) return 0;
+    g_pcReserveHeld.store(true);
+    return 1;
+}
+static uint32_t pc_reserve_uses() { return g_pcReserveUses.load(); }
+extern bool (*g_hostReserveRelease)();               // shims_gl.cpp
+extern int (*g_hostReserveTake)();
+extern uint32_t (*g_hostReserveUses)();
 
 // ISAAC360_WATCH=OFFSET (hex): a hardware write watch on the player's object at that offset (the player as the looks
 // trace last saw it, shims_looks.cpp), on the game's main thread: each write logged with the translated function that
@@ -151,9 +183,16 @@ static DWORD WINAPI watch_arm(void* arg) {
 static DWORD WINAPI watchdog(void*) {
     uint32_t last = gl_frame_count();
     int still = 0;
+    static const uint32_t reserveTest = getenv("ISAAC360_RESERVE_TEST") ? (uint32_t)atoi(getenv("ISAAC360_RESERVE_TEST")) : 0;
+    bool reserveTested = false;
     for (;;) {
         Sleep(100);
         uint32_t f = gl_frame_count();
+        if (reserveTest && !reserveTested && f >= reserveTest && g_hostReserveRelease) {
+            reserveTested = true;
+            recomp_log("test: the emergency reserve given away at frame %u (%s)", f,
+                       g_hostReserveRelease() ? "it was held" : "it wasn't held");
+        }
         if (f != last) {
             last = f;
             still = 0;
@@ -210,6 +249,12 @@ int main(int argc, char** argv) {
         cfg.commitMemory = commit_memory;
         cfg.decommitMemory = decommit_memory;
         cfg.freeMemory = short_of_memory;
+    }
+    if (getenv("ISAAC360_FREE_LIMIT_MB") && atoi(getenv("ISAAC360_FREE_LIMIT_MB")) > 0) {
+        g_hostFreeMemory = pc_free_memory;
+        g_hostReserveRelease = pc_reserve_release;
+        g_hostReserveTake = pc_reserve_take;
+        g_hostReserveUses = pc_reserve_uses;
     }
     shims_register_all();
     CreateThread(0, 0, watchdog, 0, 0, 0);

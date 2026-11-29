@@ -44,7 +44,12 @@ struct HostPad {                                     // shims_input.cpp
 extern bool (*g_hostPadSource)(int index, HostPad* out);
 extern uint32_t (*g_hostFreeMemory)();             // shims_gl.cpp
 extern uint32_t (*g_hostHeapBytes)();
+extern bool (*g_hostReserveRelease)();               // shims_gl.cpp: the emergency reserve (below)
+extern int (*g_hostReserveTake)();
+extern uint32_t (*g_hostReserveUses)();
+void gl_note_free_memory(uint32_t bytes);           // shims_gl.cpp
 extern "C" size_t spire_big_bytes(void);            // src/recomp/big_alloc.c
+extern "C" int (*spire_alloc_failed)(void);         // big_alloc.c: a malloc that found no memory asks it, then tries again
 extern std::atomic<bool> g_quitRequested;           // shims_gl.cpp: the game thread quits at its frame's end
 extern void (*g_hostQuit)();
 
@@ -109,6 +114,43 @@ bool DecommitMemory(uint8_t* base, uint32_t offset, uint32_t size) {
 }
 
 uint32_t FreeMemory();
+
+// The emergency reserve: 8 MB committed (and touched) at start-up, released by whichever allocation finds no memory
+// (newlib's malloc through big_alloc.c, so C++'s new too; the guest heap's commits after the GL layer's own pressure
+// path; the GL layer's images), which then tries again. A moment of memory pressure where nothing can be freed (on
+// another thread, inside a GL call) then costs a stutter rather than the game: the GL layer's next safe point makes
+// room and takes the reserve back (gl_vk.cpp check_free_memory). Console boot 38 went back to the dashboard on one
+// failed allocation in the menu's load after a run. Releasing allocates nothing (an allocation failed just before).
+enum { kReserveBytes = 8 << 20 };
+std::atomic<void*> g_reserve(nullptr);
+std::atomic<uint32_t> g_reserveUses(0);
+
+bool ReserveRelease() {
+    void* p = g_reserve.exchange(nullptr);
+    if (!p) return false;
+    uint32_t none = 0;
+    NtFreeVirtualMemory(&p, &none, MEM_RELEASE, 0);
+    g_reserveUses.fetch_add(1);
+    return true;
+}
+
+int ReserveReleaseC() { return ReserveRelease() ? 1 : 0; }
+
+// 1: taken now, 0: held already, -1: no memory for it
+int ReserveTake() {
+    if (g_reserve.load()) return 0;
+    void* p = 0;
+    uint32_t n = kReserveBytes;
+    if (!NT_SUCCESS(NtAllocateVirtualMemory(&p, &n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, 0))) return -1;
+    memset(p, 0, kReserveBytes);                      // committed and touched: the pages are this title's
+    void* none = nullptr;
+    if (g_reserve.compare_exchange_strong(none, p)) return 1;
+    n = 0;
+    NtFreeVirtualMemory(&p, &n, MEM_RELEASE, 0);
+    return 0;
+}
+
+uint32_t ReserveUses() { return g_reserveUses.load(); }
 
 // ------------------------------------------------------------------------------------------------ pads
 volatile uint16_t gHeld = 0;                         // every pad's buttons (the quit chord)
@@ -258,6 +300,7 @@ void* Watchdog(void*) {
             recomp_log_drain();
             _exit(0);
         }
+        gl_note_free_memory(FreeMemory());           // the frame lines' lowest free memory, loads included
         uint32_t f = gl_frame_count();
         if (f != last) {
             last = f;
@@ -334,6 +377,11 @@ void* GameMain(void*) {
     g_hostFreeMemory = FreeMemory;
     g_hostHeapBytes = HostHeapBytes;
     g_hostQuit = Quit;
+    if (ReserveTake() < 0) recomp_log("memory: no memory for the emergency reserve at start-up");
+    g_hostReserveRelease = ReserveRelease;
+    g_hostReserveTake = ReserveTake;
+    g_hostReserveUses = ReserveUses;
+    spire_alloc_failed = ReserveReleaseC;
 
     pthread_t watchdog;
     if (pthread_create(&watchdog, 0, Watchdog, 0) == 0) pthread_detach(watchdog);

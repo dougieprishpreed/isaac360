@@ -119,12 +119,27 @@ static void release(void* p) {
 
 size_t spire_big_bytes(void) { return g_bytes; }
 
+/* isaac360: an allocation that finds no memory asks the host's emergency reserve (host_xsdk.cpp) once and tries
+   again; the GL layer's next safe point makes room and takes the reserve back. Console boot 38 went back to the
+   dashboard on one failed allocation (std::bad_alloc) in the menu's load after a run. The hook allocates nothing. */
+int (*spire_alloc_failed)(void) = 0;
+
+static int retry_after_failure(int* tried) {
+    if (*tried || !spire_alloc_failed) return 0;
+    *tried = 1;
+    return spire_alloc_failed();
+}
+
 void* __wrap_malloc(size_t n) {
-    if (n >= BIG) {
-        void* p = pages(n);
-        if (p) return p;
+    int tried = 0;
+    for (;;) {
+        if (n >= BIG) {
+            void* p = pages(n);
+            if (p) return p;
+        }
+        void* p = __real_malloc(n);
+        if (p || !n || !retry_after_failure(&tried)) return p;
     }
-    return __real_malloc(n);
 }
 
 void __wrap_free(void* p) {
@@ -136,11 +151,15 @@ void __wrap_free(void* p) {
 void* __wrap_calloc(size_t count, size_t size) {
     if (size && count > (size_t)-1 / size) return NULL;
     /* the kernel's pages come zeroed */
-    if (count * size >= BIG) {
-        void* p = pages(count * size);
-        if (p) return p;
+    int tried = 0;
+    for (;;) {
+        if (count * size >= BIG) {
+            void* p = pages(count * size);
+            if (p) return p;
+        }
+        void* p = __real_calloc(count, size);
+        if (p || !count || !size || !retry_after_failure(&tried)) return p;
     }
-    return __real_calloc(count, size);
 }
 
 /* a big block moved into a new one of n bytes (had: its size) */
@@ -156,8 +175,12 @@ static void* big_realloc(void* p, size_t had, size_t n) {
 void* __wrap_realloc(void* p, size_t n) {
     size_t had;
     if (!big_block(p, &had, 0)) {
-        /* newlib's block: grown or shrunk where it is */
-        return __real_realloc(p, n);
+        /* newlib's block: grown or shrunk where it is (a failed realloc leaves p as it was) */
+        int tried = 0;
+        for (;;) {
+            void* q = __real_realloc(p, n);
+            if (q || !n || !retry_after_failure(&tried)) return q;
+        }
     }
     return big_realloc(p, had, n);
 }

@@ -190,6 +190,18 @@ uint64_t shims_job_idle_waits();                            // shims_kernel32.cp
 uint64_t shims_main_clock_reads();                          // shims_kernel32.cpp
 uint32_t (*g_hostFreeMemory)() = 0;                // the console's free memory in bytes (host_xsdk.cpp), for the log
 uint32_t (*g_hostHeapBytes)() = 0;                 // the console's C heap and big blocks (host_xsdk.cpp)
+// the console's emergency reserve (host_xsdk.cpp): given to an allocation that finds no memory, taken again at the GL
+// layer's safe points (gl_vk.cpp check_free_memory), the times it was given
+bool (*g_hostReserveRelease)() = 0;
+int (*g_hostReserveTake)() = 0;
+uint32_t (*g_hostReserveUses)() = 0;
+// the lowest free memory seen since the last frame line (the GL layer's checks, the console's watchdog every 100 ms)
+static std::atomic<uint32_t> g_freeLowest(~0u);
+void gl_note_free_memory(uint32_t bytes) {
+    uint32_t low = g_freeLowest.load();
+    while (bytes < low && !g_freeLowest.compare_exchange_weak(low, bytes)) {
+    }
+}
 // A quit the platform asked for (the console's Back + Start) happens here, at a frame's end with the GPU idle: the
 // game thread never presents into a display that is closing (host_xsdk.cpp)
 std::atomic<bool> g_quitRequested(false);
@@ -739,6 +751,7 @@ static void present_and_log() {
     // archive blocks past the budget or unread for a minute go; all but this second's when the console runs short
     if (g_frames % 60 == 0) {
         uint32_t free = g_hostFreeMemory ? g_hostFreeMemory() : ~0u;
+        gl_note_free_memory(free);
         vf_trim(free < (48u << 20) ? 1 : 60);
         if (free < (32u << 20)) hle_image_trim_low();     // as gl_vk gives idle images back
     }
@@ -746,8 +759,17 @@ static void present_and_log() {
         // seconds since the first frame: loading shows as the gap between frames 1 and 2
         static std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
         double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        char free[32] = "";
-        if (g_hostFreeMemory) sprintf(free, ", free %u MB", g_hostFreeMemory() >> 20);
+        char free[128] = "";
+        if (g_hostFreeMemory) {
+            uint32_t now = g_hostFreeMemory(), low = g_freeLowest.exchange(~0u);
+            if (low > now) low = now;
+            uint32_t uses = g_hostReserveUses ? g_hostReserveUses() : 0;
+            if (uses)
+                sprintf(free, ", free %u MB (lowest %u since the last line; the emergency reserve used %u times)", now >> 20,
+                        low >> 20, uses);
+            else
+                sprintf(free, ", free %u MB (lowest %u since the last line)", now >> 20, low >> 20);
+        }
         // where memory goes: the guest heap's high mark (committed on the console), the host's C heap, the archive
         // readers' cached blocks, the GL layer's buffers
         char mem[192];

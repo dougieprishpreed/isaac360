@@ -13,6 +13,7 @@
 // * Vertex data and indices are copied out of guest memory for each draw, in host byte order.
 #include "gl_vk.h"
 #include "lz.h"
+#include "vfile.h"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -34,6 +35,12 @@
 void gl_window_size(int& w, int& h);                // shims_user32.cpp: the game's window
 uint32_t gl_frame_count();                          // shims_gl.cpp
 extern uint32_t (*g_hostFreeMemory)();               // shims_gl.cpp (the console's free memory)
+// the host's emergency reserve (shims_gl.cpp, set by host_xsdk.cpp): give it to an allocation that finds no memory
+// (true if it was held), take it again (1 taken now, 0 held already, -1 no memory), the times it was given
+extern bool (*g_hostReserveRelease)();
+extern int (*g_hostReserveTake)();
+extern uint32_t (*g_hostReserveUses)();
+void gl_note_free_memory(uint32_t bytes);           // shims_gl.cpp: the lowest free memory between frame lines
 
 namespace {
 
@@ -600,6 +607,9 @@ bool make_image(Image& im, int w, int h, VkFormat format, bool depth) {
         bool freed = reclaim_images();
         g_makingImage = outer;
         if (freed) got = vkAllocateMemory(g_dev, &ai, 0, &im.mem) == VK_SUCCESS;
+        // the last resort: the host's emergency reserve (the next safe point makes room and takes it back)
+        if (!got && g_hostReserveRelease && g_hostReserveRelease())
+            got = vkAllocateMemory(g_dev, &ai, 0, &im.mem) == VK_SUCCESS;
     }
     if (!got) {
         recomp_log("gl_vk: no memory for a %dx%d image", w, h);
@@ -637,6 +647,9 @@ void destroy_image_now(Image& im) {
     memset(&im, 0, sizeof(im));
 }
 
+// images retired and waiting for their frame (retire_image, free_garbage): free_retired_now's trigger
+uint64_t g_garbageBytes = 0;
+
 // an image may still be in this frame's commands or an earlier frame's: freed when this frame retires
 void retire_image(Image& im) {
     if (!im.image) return;
@@ -655,12 +668,14 @@ void retire_image(Image& im) {
     memset(&g, 0, sizeof(g));
     g.image = im;
     g_frames[g_frame].garbage.push_back(g);
+    g_garbageBytes += im.bytes;
     memset(&im, 0, sizeof(im));
 }
 
 void free_garbage(Frame& f) {
     for (size_t i = 0; i < f.garbage.size(); ++i) {
         Garbage& g = f.garbage[i];
+        g_garbageBytes -= g.image.bytes < g_garbageBytes ? g.image.bytes : g_garbageBytes;
         if (g.fb) vkDestroyFramebuffer(g_dev, g.fb, 0);
         destroy_image_now(g.image);
         free_buffer(g.buffer);
@@ -1828,6 +1843,12 @@ size_t g_packHeld = 0;                              // the raw pixels of jobs no
 // frame on the console (boot 14). Up to RAW_KEPT, the oldest let go first, each for at most two seconds, and all of
 // them when an image finds no memory.
 enum { RAW_KEPT = 24 << 20, RAW_KEPT_FRAMES = 120 };
+// Optional memory, the speed caches (the packer's queue past PACK_HELD_SHORT, the raw pixels kept for first draws, the
+// reload pool's images), is taken only while the console keeps CACHE_FLOOR free besides it: they hold memory for speed
+// and must never be what runs the console out (boot 38). Checked before they grow, not trimmed after. The PC has no
+// limit (ISAAC360_FREE_LIMIT_MB=N gives it the console's).
+enum { CACHE_FLOOR = 24 << 20, PACK_HELD_SHORT = 4 << 20 };
+bool room_for(size_t bytes) { return !g_hostFreeMemory || g_hostFreeMemory() >= CACHE_FLOOR + bytes; }
 size_t g_rawKept = 0;
 std::deque<std::pair<uint32_t, uint32_t> > g_keptRaw;   // (name, gen), oldest first
 
@@ -1872,21 +1893,28 @@ void packer_thread(void*) {
 
 void collect_packed();
 
+// the game's thread waits until the packer holds no more than limit bytes of raw pixels besides adding (or none)
+void wait_for_packer(size_t limit, size_t adding) {
+    collect_packed();
+    while (g_packerStarted && g_packHeld && g_packHeld + adding > limit) {
+        {
+            std::unique_lock<std::mutex> l(g_packLock);
+            if (g_packDone.empty()) g_packDoneWake.wait_for(l, std::chrono::milliseconds(50));
+        }
+        collect_packed();
+    }
+}
+
 // Past PACK_HELD the game's thread waits for the packer to catch up rather than packing itself: the packer runs on
 // another hardware thread beside the game's loading, where packing on the game's thread added every byte of a new
 // run's ~90 MB to that one frame (boot 20: 178 ms of glTexImage2D in the new run's 2.4 s frame).
 void pack_later(uint32_t name, Texture& t, std::vector<uint8_t>& rgba, const std::string& key = std::string()) {
     collect_packed();
     t.gen = ++g_packGen;
-    if (g_packHeld + rgba.size() > PACK_HELD && g_packerStarted) {
+    const size_t held = room_for(rgba.size()) ? (size_t)PACK_HELD : (size_t)PACK_HELD_SHORT;
+    if (g_packHeld + rgba.size() > held && g_packerStarted) {
         log_once("gl_vk: the packer holds %u MB; uploads wait for it", (unsigned)(g_packHeld >> 20));
-        while (g_packHeld && g_packHeld + rgba.size() > PACK_HELD) {
-            {
-                std::unique_lock<std::mutex> l(g_packLock);
-                if (g_packDone.empty()) g_packDoneWake.wait_for(l, std::chrono::milliseconds(50));
-            }
-            collect_packed();
-        }
+        wait_for_packer(held, rgba.size());
     }
     t.raw.reset(new std::vector<uint8_t>());
     t.raw->swap(rgba);
@@ -1923,7 +1951,7 @@ void collect_packed() {
         t.packed = (uint32_t)t.lz.size();
         g_packedBytes += t.lz.size();
         size_t n = t.raw->size();
-        if (!t.img.image && n <= RAW_KEPT) {
+        if (!t.img.image && n <= RAW_KEPT && room_for(n)) {
             release_kept_raw(RAW_KEPT - n);
             t.rawKept = true;
             t.keptFrame = gl_frame_count();
@@ -1999,7 +2027,8 @@ void pool_trim(uint64_t keep) {
 
 // a texture the game deletes: its image (and packed pixels) wait for the next load of its file
 bool pool_put(Texture& t) {
-    if (t.key.empty() || !t.img.image || t.target || t.lz.empty() || !pool_budget() || t.img.bytes > pool_budget() / 2)
+    if (t.key.empty() || !t.img.image || t.target || t.lz.empty() || !pool_budget() || t.img.bytes > pool_budget() / 2 ||
+        !room_for(0))                               // kept only while the console has room: else it goes
         return false;
     std::map<std::string, Pooled>::iterator it = g_reloadPool.find(t.key);
     if (it != g_reloadPool.end()) pool_erase(it);
@@ -2083,7 +2112,8 @@ bool take_named(uint32_t name, Texture& t, uint32_t pixels, uint32_t format, uin
     t.packed = (uint32_t)t.lz.size();
     g_packedBytes += t.lz.size();
     t.gen = ++g_packGen;
-    if (next.filled && next.bytes <= RAW_KEPT && pixels < g_mem_size && next.bytes <= g_mem_size - pixels) {
+    if (next.filled && next.bytes <= RAW_KEPT && room_for(next.bytes) && pixels < g_mem_size &&
+        next.bytes <= g_mem_size - pixels) {
         // the first draw makes the image from these, as from the packer's kept ones (collect_packed)
         t.raw.reset(new std::vector<uint8_t>(g_mem + pixels, g_mem + pixels + next.bytes));
         g_packedBytes += next.bytes;
@@ -2214,11 +2244,86 @@ bool reclaim_images() {
     return true;
 }
 
+// Memory at the GL layer's safe points (between GL calls on its thread, where its state can change): as textures
+// arrive (once a MB given, or for an upload of a MB or more) and at every 30th frame's end. A load gives its textures
+// inside one long frame, where the frame-end checks don't run, and a failed allocation can't make room itself (it may
+// be another thread's, or in the middle of a GL call). Console boot 38: exiting a run during a boss fight, the menu's
+// load took free memory from 39 MB to none (the host heap 76 -> 101 MB: the packer's queue and the raw pixels kept
+// for first draws, while the run's deleted textures waited for a frame's end) and the next host allocation failed.
+// Three parts since: the speed caches take memory only with room to spare (room_for); the game's deleted textures
+// give their memory back as soon as 16 MB of them wait (free_retired_now, glDeleteTextures), so a scene change never
+// holds two scenes' textures; and an allocation that still finds none takes the host's emergency reserve
+// (host_xsdk.cpp: 8 MB). Here, below LOW_FREE or once the reserve went, the packer's queue is waited for, the kept raw
+// pixels, the reload pool, half the image cache and the read cache's idle blocks go, and the images no draw of this
+// frame uses give their memory back (reclaim_images, the guest heap's free runs too); the reserve is taken again once
+// RESERVE_BACK is free.
+enum { LOW_FREE = 16 << 20, GARBAGE_NOW = 16 << 20, RESERVE_BACK = 32 << 20 };
+uint64_t g_freeCheckedAt = 0;                       // g_texBytes at the last check
+uint32_t g_reserveUsesSeen = 0;                     // the reserve's uses this layer has answered
+// Below the floor the relief runs again only once memory has fallen RELIEF_STEP below what the last one left, or
+// RELIEF_FRAMES later: memory that stays short (what is left is in use) made it run at every check for nothing, a GPU
+// wait each 30 frames (PC, a 220 MB guest limit with ISAAC360_FREE_LIMIT_MB=238)
+enum { RELIEF_STEP = 4 << 20, RELIEF_FRAMES = 600 };
+uint32_t g_reliefLeft = 0, g_reliefFrame = 0;
+
+// the retired images freed now rather than with their frames: what is recorded is submitted and waited for
+bool free_retired_now() {
+    bool any = false;
+    for (int i = 0; i < FRAMES; ++i) any = any || !g_frames[i].garbage.empty();
+    if (!any) return false;
+    g_lastSet = VK_NULL_HANDLE;                     // a new image may reuse a freed view's handle
+    if (g_recording) flush_wait();
+    else vkQueueWaitIdle(g_queue);
+    for (int i = 0; i < FRAMES; ++i) free_garbage(g_frames[i]);
+    return true;
+}
+
+void check_free_memory(size_t coming, bool frameEnd) {
+    if (!g_hostFreeMemory || !g_dev) return;
+    static bool busy = false;
+    if (busy) return;
+    const uint32_t uses = g_hostReserveUses ? g_hostReserveUses() : 0;
+    const bool spent = uses != g_reserveUsesSeen;
+    if (!spent && !frameEnd && coming < (1u << 20) && g_texBytes - g_freeCheckedAt < (1u << 20)) return;
+    g_freeCheckedAt = g_texBytes;
+    const uint32_t before = g_hostFreeMemory();
+    gl_note_free_memory(before);
+    const bool again = !g_reliefFrame || before + RELIEF_STEP <= g_reliefLeft ||
+                       gl_frame_count() - g_reliefFrame >= RELIEF_FRAMES;
+    if (spent || (before < LOW_FREE + coming && again)) {
+        busy = true;
+        g_reserveUsesSeen = uses;
+        wait_for_packer(0, 0);
+        release_kept_raw(0);
+        pool_trim(0);
+        hle_image_trim_low();
+        vf_trim(1);
+        bool images = reclaim_images();
+        busy = false;
+        g_reliefLeft = g_hostFreeMemory();
+        g_reliefFrame = gl_frame_count() ? gl_frame_count() : 1;
+        static int logged = 0;
+        if (logged++ < 24)
+            recomp_log("memory: %s at frame %u (%u MB free, an upload of %u KB coming): the packer's queue, kept pixels and "
+                       "pool went%s; %u MB free after", spent ? "the emergency reserve went to an allocation that found none"
+                       : "free memory short", gl_frame_count(), before >> 20, (unsigned)(coming >> 10),
+                       images ? ", and idle images" : "", g_hostFreeMemory() >> 20);
+    }
+    if (g_hostReserveTake && g_hostFreeMemory() >= RESERVE_BACK && g_hostReserveTake() > 0) {
+        static int logged = 0;
+        if (uses && logged++ < 24)
+            recomp_log("memory: the emergency reserve taken back at frame %u (%u MB free)", gl_frame_count(),
+                       g_hostFreeMemory() >> 20);
+    }
+}
+
 // at the end of a frame: the least recently drawn packed textures not drawn this frame give their images back
 // until the total is under the budget (their pixels stay packed; a later draw makes the image again). On the
 // console, also while free memory is short: those not drawn for a second, up to 16 MB a time (checked every 30
 // frames; retired images free two frames later).
 void evict_textures() {
+    if (gl_frame_count() % 30 == 0 || (g_hostReserveUses && g_hostReserveUses() != g_reserveUsesSeen))
+        check_free_memory(0, true);
     if (g_hostFreeMemory && gl_frame_count() % 30 == 0 && g_hostFreeMemory() < (32u << 20)) {
         release_kept_raw(0);
         if (g_poolBytes) log_once("free memory short: the reload pool's images go");
@@ -2315,6 +2420,7 @@ void bloom_rows(Program& p, uint32_t first) {
             g.image = g_bloomRows;
             g.fb = g_bloomRowsFb;
             f.garbage.push_back(g);
+            g_garbageBytes += g_bloomRows.bytes;
             memset(&g_bloomRows, 0, sizeof(g_bloomRows));
             g_bloomRowsFb = VK_NULL_HANDLE;
         }
@@ -3275,6 +3381,17 @@ void vk_glDeleteTextures(X86* c) {
         delete_texture(it);
     }
     RET_STD(c, 2, 0);
+    // a scene's textures deleted (a run's exit, a new floor): their memory now rather than at frames' ends, which a
+    // load (one long frame) doesn't reach, so the next scene's never adds to the last one's (check_free_memory)
+    if (g_garbageBytes >= GARBAGE_NOW) {
+        uint64_t waiting = g_garbageBytes;
+        if (free_retired_now()) {
+            static int logged = 0;
+            if (logged++ < 24)
+                recomp_log("memory: %u MB of deleted textures given back at frame %u, not left for the frame's end",
+                           (unsigned)(waiting >> 20), gl_frame_count());
+        }
+    }
 }
 void vk_glActiveTexture(X86* c) { g_activeUnit = (ARG(c, 0) - GL_TEXTURE0) & (MAX_UNITS - 1); RET_STD(c, 1, 0); }
 void vk_glBindTexture(X86* c) {
@@ -3393,6 +3510,7 @@ void vk_glTexImage2D(X86* c) {
         log_once("glTexImage2D level %u", level);
         return;
     }
+    if (pixels && w > 0 && h > 0) check_free_memory((size_t)w * h * 4, false);
     Texture& t = texture(g_units[g_activeUnit]);
     t.data = pixels != 0;
     t.format = format;

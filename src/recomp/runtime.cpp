@@ -260,13 +260,19 @@ void guest_backtrace(X86* c) {
 // dashboard. The console has no fault handler, and the abort or null pointer after a failed allocation froze it.
 extern uint32_t (*g_hostFreeMemory)();               // shims_gl.cpp (set by host_xsdk.cpp)
 extern uint32_t (*g_hostHeapBytes)();
+extern bool (*g_hostReserveRelease)();               // shims_gl.cpp: the console's emergency reserve
+extern uint32_t (*g_hostReserveUses)();
+uint64_t gl_vk_image_bytes();                        // gl_vk.cpp
+uint64_t gl_vk_packed_bytes();
 static void out_of_host_memory() {
     static std::atomic<int> once(0);
     if (once.fetch_add(1) == 0) {
         char line[256];
         snprintf(line, sizeof(line), "FATAL out of host memory (an allocation failed): free %u MB, host heap %u MB, guest "
-                 "heap %u MB\n", g_hostFreeMemory ? g_hostFreeMemory() >> 20 : 0,
-                 g_hostHeapBytes ? g_hostHeapBytes() >> 20 : 0, guest_heap_used() >> 20);
+                 "heap %u MB, images %u MB (+%u MB packed), the emergency reserve used %u times\n",
+                 g_hostFreeMemory ? g_hostFreeMemory() >> 20 : 0, g_hostHeapBytes ? g_hostHeapBytes() >> 20 : 0,
+                 guest_heap_used() >> 20, (unsigned)(gl_vk_image_bytes() >> 20), (unsigned)(gl_vk_packed_bytes() >> 20),
+                 g_hostReserveUses ? g_hostReserveUses() : 0);
         fputs(line, stdout);
         fflush(stdout);
         if (g_log) {
@@ -607,6 +613,12 @@ uint32_t guest_malloc(uint32_t size) {
             block = take_block(need, total);
         }
     }
+    // the last resort, on any thread: the host's emergency reserve (the GL layer's next safe point makes room and takes
+    // it back; console boot 38)
+    if (!block && g_hostReserveRelease && g_hostReserveRelease()) {
+        total = need + (g_heapCheck ? 32 : 16);
+        block = take_block(need, total);
+    }
     if (!block) {
         recomp_log("guest heap exhausted: %u bytes requested, %u in use", size, g_used);
         return 0;
@@ -825,8 +837,10 @@ bool guest_vm_commit(uint32_t a, uint32_t size) {
             if (r == g_vmRegions.end() || a + size > r->first + r->second) return false;
             if (vm_commit_pages(a / kPage, (a + size + kPage - 1) / kPage)) return true;
         }
-        // the console's memory short: the GL layer's idle images go, then once more
-        if (attempt || !g_memoryPressureHook || !g_memoryPressureHook()) return false;
+        // the console's memory short: the GL layer's idle images go (on its thread), then the host's emergency reserve
+        if (attempt == 0 && g_memoryPressureHook && g_memoryPressureHook()) continue;
+        if (attempt >= 2 || !g_hostReserveRelease || !g_hostReserveRelease()) return false;
+        attempt = 1;
     }
 }
 
