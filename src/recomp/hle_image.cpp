@@ -88,9 +88,9 @@ bool checking() {
 
 // the decode's stream's file: "h1h2-size-checksum-settings", or empty (not an archive's entry)
 std::string key_of(uint32_t stream) {
-    if (!stream || stream + 16 > g_mem_size || RD32(stream) != kStreamVtable) return std::string();
+    if (!stream || !guest_span(stream, 16) || RD32(stream) != kStreamVtable) return std::string();
     uint32_t entry = RD32(stream + 0xc);
-    if (!entry || entry + 0x18 > g_mem_size) return std::string();
+    if (!entry || !guest_span(entry, 0x18)) return std::string();
     char k[64];
     snprintf(k, sizeof(k), "%08x%08x-%08x-%08x-%02x", RD32(entry + 4), RD32(entry + 8), RD32(entry + 0x10),
              RD32(entry + 0x14), RD8(kSettings));

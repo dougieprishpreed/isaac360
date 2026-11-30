@@ -737,7 +737,7 @@ void load_frames_present() {
         // the loading picture's number (F_951f60: loadimages-%03u.png, the game's field +0x17C of [0xC72A20] mod 56
         // plus 1)
         const uint32_t owner = RD32(0xc72a20u);
-        const uint32_t pick = owner && owner + 0x180 <= g_mem_size ? RD32(owner + 0x17c) : 0;
+        const uint32_t pick = owner && guest_span(owner, 0x180) ? RD32(owner + 0x17c) : 0;
         recomp_log("load frames: frame %u ran %.0f ms, the loading screen presented %u times in it (the main thread's "
                    "chores read the clock %u times, at most %.1f ms apart); loading picture %u (field %u)", g_frames, ran,
                    s.injected, s.chances, s.longestGap, pick % 56 + 1, pick);
@@ -773,7 +773,7 @@ static void video_precache_clamp() {
     static const int frames = getenv("ISAAC360_VIDEO_FRAMES") ? atoi(getenv("ISAAC360_VIDEO_FRAMES")) : 4;
     if (frames <= 0) return;
     const uint32_t manager = RD32(game::kVideoManagerPtr);
-    if (!manager || manager + game::kVideoPrecacheOff + 4 > g_mem_size) return;
+    if (!manager || !guest_span(manager, game::kVideoPrecacheOff + 4)) return;
     const uint32_t had = RD32(manager + game::kVideoPrecacheOff);
     if (had <= (uint32_t)frames) return;
     WR32(manager + game::kVideoPrecacheOff, (uint32_t)frames);

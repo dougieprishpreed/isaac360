@@ -51,7 +51,7 @@ void dump_costumes(uint32_t p, const char* when) {
     for (uint32_t i = 0; i < n; ++i) {
         uint32_t r = begin + i * 0x130;
         uint32_t cfg = RD32(r);
-        int id = cfg && cfg + 8 <= g_mem_size ? (int)RD32(cfg + 4) : -1;
+        int id = cfg && guest_span(cfg, 8) ? (int)RD32(cfg + 4) : -1;
         recomp_log("looks:  %u: +00 %08x (id %d) +04 %08x +08 %08x +0c %08x +10 %08x; +110 %08x +114 %08x +118 %08x "
                    "+11c %08x +120 %08x +124 %08x +128 %08x +12c %08x", i, cfg, id, RD32(r + 4), RD32(r + 8),
                    RD32(r + 0xc), RD32(r + 0x10), RD32(r + 0x110), RD32(r + 0x114), RD32(r + 0x118), RD32(r + 0x11c),
@@ -201,7 +201,7 @@ void looks_room_entered() {
 extern "C" int hle_trace_costume(X86* c) {
     if (!g_on) return 0;
     uint32_t p = c->r[1], sp = c->r[4], cfg = RD32(sp + 4);
-    int id = cfg && cfg + 8 <= g_mem_size ? (int)RD32(cfg + 4) : -1;
+    int id = cfg && guest_span(cfg, 8) ? (int)RD32(cfg + 4) : -1;
     if (lines_left(1))
         recomp_log("looks: AddCostume item %d (config %08x, flag %u) for %08x (vtable %08x) from %08x at frame %u", id,
                    cfg, RD32(sp + 8), p, RD32(p), RD32(sp), gl_frame_count());

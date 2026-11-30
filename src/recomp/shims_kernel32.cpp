@@ -220,7 +220,7 @@ void cs_enter(X86* c, uint32_t a, CsSlot* slot) {
         return;
     }
     uint32_t esp = c->r[4], ebp = c->r[5], site[2] = {RD32(esp), 0};
-    if (ebp > esp && ebp - esp < 0x10000 && ebp + 8 <= g_mem_size) site[1] = RD32(ebp + 4);
+    if (ebp > esp && ebp - esp < 0x10000 && guest_span(ebp, 8)) site[1] = RD32(ebp + 4);
     else recomp_guest_returns(c, site, 2);
     if (!guest_lock_try(*slot->m, me)) {
         uint32_t holder0 = slot->holder0.load(std::memory_order_relaxed), holder1 = slot->holder1.load(std::memory_order_relaxed);

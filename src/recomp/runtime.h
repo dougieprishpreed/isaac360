@@ -101,6 +101,8 @@ GuestThread* guest_thread(X86* c);
 uint32_t thread_create(uint32_t entry, uint32_t arg, uint32_t* tid_out);   // returns a handle
 X86* cpu_new_thread();
 
+// [a, a + n) lies inside guest memory, without wrapping ("a + n > g_mem_size" passed a = 0xFFFFFFFF; console boot 48)
+inline bool guest_span(uint32_t a, uint32_t n) { return a < g_mem_size && g_mem_size - a >= n; }
 void recomp_log(const char* fmt, ...);
 void recomp_log_drain();                    // waits until the log writer has written every line
 // the console's watchdog: as recomp_log_drain, but it never waits more than ms for the log's lock either (false: the

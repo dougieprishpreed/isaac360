@@ -363,7 +363,7 @@ void hle_archive_streams(uint32_t* now, uint32_t* most) {
 // bytes copied
 extern "C" int hle_archive_read(X86* c) {
     uint32_t self = c->r[1], esp = c->r[4];
-    if (!self || self + AT_END + 1 > g_mem_size) return 0;
+    if (!self || !guest_span(self, AT_END + 1)) return 0;
     uint32_t dst = RD32(esp + 4), want = RD32(esp + 8) * RD32(esp + 12);
     if (dst > g_mem_size || want > g_mem_size - dst) return 0;
     uint32_t pos = RD32(self + WIN_POS), len = RD32(self + WIN_LEN);
