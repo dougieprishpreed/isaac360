@@ -15,18 +15,18 @@ everything), and the game's runtime DLLs rebased (tools/recomp/rebase.py). Layou
                          the environment, e.g. ISAAC360_SHOTS=600,1200 for screenshots beside the XEX)
 
     py -3 tools/stage_console.py [--xex build/console/recomp/default.xex] [--out build/console/isaac360]
-                                 [--ending-test] [--effects-test] [--room-test] [--stress-test]
+                                 [--ending-test] [--effects-test] [--room-test] [--targeted-test]
 
 --ending-test adds tools/ending_test.lua (the player takes no damage) and --effects-test tools/effects_test.lua (each
 new run starts with a tour of the screen effects), --room-test tools/room_test.lua (a new run on Hard visits the
 Depths' room 420 three times: as it is, without its Nulls, without its fireplaces too; then large rooms of Downpour,
 Dross, the Burning Basement and the Flooded Caves, and a room of Gapers with a pill's bloom, Mama Mega!, Retro Vision
-and Wavy Cap), --stress-test tools/stress_test.lua (a new run on Hard, restarted on the seed GXX8 62M6, plays itself for
-~15 minutes: the known slow rooms and effects, every floor's largest and boss rooms, Exits to the menu and Continues through the pad, then Mom's Heart killed
-on Womb II and the ending once the player opens the big chest) to an overlay copy of the game's
-resources/scripts/main.lua in save/overlay; staging without any removes that copy. --stress-test also adds the line
-ISAAC360_ALLOC_SITES=1 to isaac360_args.txt (newlib's heap by call site until frame 3, big_alloc.c), which staging
-without it takes out.
+and Wavy Cap), --targeted-test tools/targeted_test.lua (a new run on Hard, restarted on the seed GXX8 62M6, plays
+itself for ~8 minutes: Exits and Continues where a room's top wall went missing, Downpour's boss, Hush's later phases,
+mass deaths, then the title screen) to an overlay copy of the game's resources/scripts/main.lua in save/overlay;
+staging without any removes that copy. --targeted-test also adds the line ISAAC360_TRACE_LOADS=12 to isaac360_args.txt
+(each load frame's passes and draws in the log, gl_vk.cpp), which staging without it takes out, as it does the old
+ISAAC360_ALLOC_SITES=1.
 Players get the same folder from tools/convert/360convert.py (360convert.exe) and their own default.xex.
 
 Copy the output folder to the console's drive and start default.xex from the dashboard of a console that runs
@@ -101,15 +101,15 @@ def set_arg_line(args_file, line, on):
 
 
 TEST_MARKS = (b'-- isaac360 ending test', b'-- isaac360 effects test', b'-- isaac360 camouflage test',
-              b'-- isaac360 room test', b'-- isaac360 stress test')
+              b'-- isaac360 room test', b'-- isaac360 stress test', b'-- isaac360 targeted test')
 
 
-def stage_test_scripts(out, ending, effects, room=False, stress=False):
+def stage_test_scripts(out, ending, effects, room=False, targeted=False):
     """The test scripts asked for (tools/ending_test.lua, tools/effects_test.lua) on the game's main.lua in the save
     overlay (read before the game's own), or no overlay copy when neither is."""
     path = os.path.join(out, 'save', 'overlay', 'resources', 'scripts', 'main.lua')
     scripts = [name for name, on in (('ending_test.lua', ending), ('effects_test.lua', effects), ('room_test.lua', room),
-                                     ('stress_test.lua', stress))
+                                     ('targeted_test.lua', targeted))
                if on]
     if scripts:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -133,10 +133,9 @@ def main():
     ap.add_argument('--room-test', action='store_true',
                     help="a new run on Hard visits busy rooms with and without effects, ~3 minutes "
                          "(tools/room_test.lua)")
-    ap.add_argument('--stress-test', action='store_true',
-                    help='a new run on Hard (seed GXX8 62M6) plays itself for ~15 minutes: the slow rooms, every floor, '
-                         'Exits and Continues, '
-                         "then Mom's Heart and the ending (tools/stress_test.lua)")
+    ap.add_argument('--targeted-test', action='store_true',
+                    help='a new run on Hard (seed GXX8 62M6) plays itself for ~8 minutes: Continues where walls went '
+                         "missing, Downpour's boss, Hush, mass deaths, the title screen (tools/targeted_test.lua)")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     count, copied, total = stage_game(args.out)
@@ -156,12 +155,13 @@ def main():
     if os.path.isdir(licenses):
         shutil.copytree(licenses, os.path.join(args.out, 'licenses'), dirs_exist_ok=True)
     os.makedirs(os.path.join(args.out, 'save'), exist_ok=True)
-    stage_test_scripts(args.out, args.ending_test, args.effects_test, args.room_test, args.stress_test)
+    stage_test_scripts(args.out, args.ending_test, args.effects_test, args.room_test, args.targeted_test)
     args_file = os.path.join(args.out, 'isaac360_args.txt')
     if not os.path.isfile(args_file):
         with open(args_file, 'w', newline='\r\n') as f:
             f.write('--mem 320\n')
-    set_arg_line(args_file, 'ISAAC360_ALLOC_SITES=1', args.stress_test)
+    set_arg_line(args_file, 'ISAAC360_ALLOC_SITES=1', False)
+    set_arg_line(args_file, 'ISAAC360_TRACE_LOADS=12', args.targeted_test)
     with open(os.path.join(args.out, 'README.txt'), 'w', newline='\r\n') as f:
         f.write(README)
     print('staged', os.path.abspath(args.out))

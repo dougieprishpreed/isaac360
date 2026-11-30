@@ -445,7 +445,40 @@ FrameCounts g_counts, g_lastCounts;
 // ISAAC360_TRACE_FRAME=N,M,...: each pass, clear and draw of those frames in the log (program, target, states,
 // textures, the first vertex and the push constants)
 std::set<uint32_t> g_traceFrames;
-bool tracing() { return !g_traceFrames.empty() && g_traceFrames.count(gl_frame_count()); }
+bool traced_frame() { return !g_traceFrames.empty() && g_traceFrames.count(gl_frame_count()); }
+// ISAAC360_TRACE_LOADS=N: every frame's passes, clears, draws and images made are kept in memory, and written out for
+// frames that ran LOAD_TRACE_MS or more (loads), N of them a session. Console boots 47, 53 and 54: a room's top wall
+// missing after some Continues (the layer behind it showing), not seen on the PC: what the load frame drew.
+enum { LOAD_TRACE_MS = 250, LOAD_TRACE_LINES = 30000 };
+int g_loadTraceLeft = -1;                           // -1: not read yet
+std::vector<std::string> g_loadTrace;
+bool load_tracing() {
+    if (g_loadTraceLeft < 0) g_loadTraceLeft = getenv("ISAAC360_TRACE_LOADS") ? atoi(getenv("ISAAC360_TRACE_LOADS")) : 0;
+    return g_loadTraceLeft > 0;
+}
+bool tracing() { return traced_frame() || (load_tracing() && !g_replaying); }
+// a trace line: to the log for a traced frame, else kept for the load trace
+void trace_out(const char* fmt, ...) {
+    char buf[480];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (traced_frame()) recomp_log("%s", buf);
+    else if (load_tracing() && g_loadTrace.size() < LOAD_TRACE_LINES) g_loadTrace.push_back(buf);
+}
+// at each frame's end: a load frame's trace written, any other frame's dropped
+void load_trace_frame_end(double frameMs) {
+    if (!load_tracing() || g_loadTrace.empty()) return;
+    if (frameMs >= LOAD_TRACE_MS) {
+        --g_loadTraceLeft;
+        recomp_log("load trace: frame %u ran %.0f ms, %u lines follow", gl_frame_count(), frameMs,
+                   (unsigned)g_loadTrace.size());
+        for (size_t i = 0; i < g_loadTrace.size(); ++i) recomp_log("%s", g_loadTrace[i].c_str());
+        recomp_log("load trace: frame %u ends", gl_frame_count());
+    }
+    std::vector<std::string>().swap(g_loadTrace);
+}
 
 // GPU time: a time stamp at each frame's first command and its last (a frame is one submit at its end, so the two
 // bound the GPU's work on it); a frame that also submitted mid-way (read-backs, full rings) is left out, its span
@@ -506,7 +539,7 @@ int find_memory(uint32_t bits, VkMemoryPropertyFlags need, VkMemoryPropertyFlags
 }
 
 bool reclaim_images(bool all);
-uint64_t pack_copies_go();
+uint64_t pack_copies_go(bool all);
 uint64_t g_readPixels = 0;                          // glReadPixels calls so far (the room lines)
 uint64_t g_readPixelsWaited = 0;                    // those that waited for the GPU
 
@@ -648,7 +681,7 @@ bool make_image(Image& im, int w, int h, VkFormat format, bool depth) {
         // the console) and the images drawn earlier in this frame (all but this draw's): made again at their next draw.
         // A draw into a room's target without its picture keeps the gap for the room (console boot 53).
         if (!got) {
-            pack_copies_go();
+            pack_copies_go(true);
             if (reclaim_images(true)) got = attempt();
             if (got) {
                 static int logged = 0;
@@ -1219,7 +1252,7 @@ bool ensure_pass(bool clearsColor, bool clearsDepth) {
     g_passDraws = 0;
     ++g_counts.passes;
     if (tracing())
-        recomp_log("trace: pass fbo %u, colour %dx%d (%s), depth %s (%s), area %dx%d", g_fbo, t.color->w, t.color->h,
+        trace_out("trace: pass fbo %u, colour %dx%d (%s), depth %s (%s), area %dx%d", g_fbo, t.color->w, t.color->h,
                    clearsColor ? "cleared" : "loaded", t.depth ? "yes" : "none", clearsDepth ? "cleared" : "loaded", aw, ah);
     g_passW = aw;
     g_passH = ah;
@@ -2283,7 +2316,12 @@ bool materialize(Texture& t) {
         ~Timed() { g_materializeMs += since(t0); }
     } timed = {t0};
     const int texelBytes = t.alpha ? 1 : 4;
-    if (!make_image(t.img, t.lw, t.lh, (VkFormat)(t.alpha ? ALPHA_FORMAT : COLOR_FORMAT), false)) return false;
+    if (tracing()) trace_out("trace: image made %dx%d%s%s%s", t.lw, t.lh, t.alpha ? " alpha" : "", t.solid ? " solid" : "",
+                             t.key.empty() ? "" : (" " + t.key).c_str());
+    if (!make_image(t.img, t.lw, t.lh, (VkFormat)(t.alpha ? ALPHA_FORMAT : COLOR_FORMAT), false)) {
+        if (tracing()) trace_out("trace: no memory for that image");
+        return false;
+    }
     if (t.solid) {
         clear_image(t.img, t.solidRgba, true);
         return true;
@@ -2338,12 +2376,16 @@ void widen_alpha(Texture& t) {
 // textures idle for two frames and gave up with none, the menu's load ran the console out of memory (boot 35).
 uint32_t g_drawPin = 1;                             // the draw being made (Texture::pin)
 
-// the packed copies of the pack's files go (their textures read the pack again when an image is made): bytes freed
-uint64_t pack_copies_go() {
+// the packed copies of the pack's files go (their textures read the pack again when an image is made): bytes freed.
+// Not those drawn in the last COPY_KEEP_FRAMES, but for the last resort (all): the drive reads the pack at ~3.5 MB/s,
+// and console boot 54's menu waited 1.35 s for an 8 MB font page read again (its copy given up at a relief).
+enum { COPY_KEEP_FRAMES = 600 };
+uint64_t pack_copies_go(bool all) {
     uint64_t freed = 0;
     for (std::map<uint32_t, Texture>::iterator it = g_textures.begin(); it != g_textures.end(); ++it) {
         Texture& t = it->second;
         if (!t.fromPack || t.lz.empty() || t.raw) continue;
+        if (!all && t.drawFrame && t.drawFrame + COPY_KEEP_FRAMES > gl_frame_count()) continue;
         freed += t.lz.size();
         g_packedBytes -= t.lz.size();
         std::vector<uint8_t>().swap(t.lz);
@@ -2378,6 +2420,8 @@ bool reclaim_images(bool all) {
         retire_image(t.img);
     }
     if (!freed && !pending) return false;
+    if (tracing()) trace_out("trace: memory short: images given back (%u KB, %u KB retired)%s", (unsigned)(freed >> 10),
+                             (unsigned)(pending >> 10), all ? ", this frame's too" : "");
     g_lastSet = VK_NULL_HANDLE;                           // a new image may reuse a freed view's handle
     if (g_recording) flush_wait();
     else vkQueueWaitIdle(g_queue);
@@ -2451,7 +2495,7 @@ void check_free_memory(size_t coming, bool frameEnd) {
         pool_trim(0);
         hle_image_trim_low();
         vf_trim(1);
-        pack_copies_go();
+        pack_copies_go(false);
         bool images = reclaim_images(false);
         busy = false;
         g_reliefLeft = g_hostFreeMemory();
@@ -2480,7 +2524,7 @@ void evict_textures() {
         check_free_memory(0, true);
     if (g_hostFreeMemory && gl_frame_count() % 30 == 0 && g_hostFreeMemory() < (32u << 20)) {
         release_kept_raw(0);
-        pack_copies_go();
+        pack_copies_go(false);
         if (g_poolBytes) log_once("free memory short: the reload pool's images go");
         pool_trim(0);
         std::vector<std::pair<uint32_t, uint32_t> > idle;     // (last drawn frame, name)
@@ -3215,7 +3259,7 @@ void emit_draw(Program& p, VkPrimitiveTopology topo, int count, uint32_t nverts,
     vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &voff);
     vkCmdBindIndexBuffer(cmd, f->indices.buf, f->iOff, wide ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
     if (tracing()) {
-        recomp_log("trace: draw %s%s, fbo %u, %d indices of %u vertices, viewport %d,%d %dx%d, blend %s %x,%x,%x,%x, "
+        trace_out("trace: draw %s%s, fbo %u, %d indices of %u vertices, viewport %d,%d %dx%d, blend %s %x,%x,%x,%x, "
                    "depth test %d write %d func %x, cull %d,%x front %x, textures%s", p.desc ? p.desc->label : "?",
                    plain ? " (plain)" : "", g_fbo,
                    count, nverts, g_viewport[0], g_viewport[1], g_viewport[2], g_viewport[3], k.blend ? "on" : "off", k.src,
@@ -3228,7 +3272,7 @@ void emit_draw(Program& p, VkPrimitiveTopology topo, int count, uint32_t nverts,
             snprintf(b, sizeof(b), " %g", v0[i]);
             vals += b;
         }
-        recomp_log("trace:   first vertex%s", vals.c_str());
+        if (traced_frame()) recomp_log("trace:   first vertex%s", vals.c_str());
         vals.clear();
         for (int i = 0; i < (int)(p.pushBytes / 4) && i < 24; ++i) {
             char b[24];
@@ -3237,7 +3281,7 @@ void emit_draw(Program& p, VkPrimitiveTopology topo, int count, uint32_t nverts,
             snprintf(b, sizeof(b), " %g", x);
             vals += b;
         }
-        recomp_log("trace:   push%s", vals.c_str());
+        if (traced_frame()) recomp_log("trace:   push%s", vals.c_str());
     }
     vkCmdDrawIndexed(cmd, (uint32_t)count, 1, 0, 0, 0);
     ++g_passDraws;
@@ -3360,7 +3404,7 @@ void clear(uint32_t mask) {
     }
     if (!n) return;
     if (tracing())
-        recomp_log("trace: clear fbo %u colour %d (%g %g %g %g) depth %d (%g)", g_fbo, color ? 1 : 0, g_clearColor[0],
+        trace_out("trace: clear fbo %u colour %d (%g %g %g %g) depth %d (%g)", g_fbo, color ? 1 : 0, g_clearColor[0],
                    g_clearColor[1], g_clearColor[2], g_clearColor[3], depth && g_passKey.depth ? 1 : 0, g_clearDepth);
     VkClearRect r;
     memset(&r, 0, sizeof(r));
@@ -3910,7 +3954,7 @@ void vk_glReadPixels(X86* c) {
     if (tracing()) {
         uint32_t ret[6] = {0, 0, 0, 0, 0, 0};
         recomp_guest_returns(c, ret, 6);
-        recomp_log("trace: glReadPixels %d,%d %dx%d fbo %u format %x, called from %08x %08x %08x %08x %08x %08x", x, y, w, h,
+        trace_out("trace: glReadPixels %d,%d %dx%d fbo %u format %x, called from %08x %08x %08x %08x %08x %08x", x, y, w, h,
                    g_fbo, format, ret[0], ret[1], ret[2], ret[3], ret[4], ret[5]);
     }
     RET_STD(c, 7, 0);
@@ -4531,6 +4575,10 @@ void effects_frame() {
 // GPU work before it is the game's frame's too)
 static void present_frame(bool injected) {
     if (!injected) {
+        static WaitClock::time_point last = WaitClock::now();
+        const WaitClock::time_point now = WaitClock::now();
+        load_trace_frame_end(std::chrono::duration<double, std::milli>(now - last).count());
+        last = now;
         effects_frame();
         g_lastCounts = g_counts;
         memset(&g_counts, 0, sizeof(g_counts));
@@ -4812,6 +4860,8 @@ bool gl_vk_replay(const uint32_t* from, const uint32_t* to, int n) {
             }
     }
     MainStep step("gl_vk: the loading screen's frame drawn again");
+    if (tracing()) trace_out("trace: the loading screen's last frame drawn again (%u commands), the game's pass ended",
+                             (unsigned)r.n);
     g_replaying = true;
     begin_recording();
     end_pass();                                     // the game's next draw begins a pass that loads its target

@@ -22,8 +22,8 @@ Add your default.xex (README.md, "Building") and copy the folder to the console'
 
     360convert.exe [path to isaac-ng.exe or the game folder] [--no-pause]
 
-The exe is built by tools/convert/build_360convert.cmd (PyInstaller, Python's standard library only, and imgpack.dll:
-tools/convert/imgpack.cpp).
+The program is built by tools/convert/build_360convert.cmd (PyInstaller with a bootloader compiled from source, as a
+folder: 360convert.exe and _internal; Python's standard library only, and imgpack.dll: tools/convert/imgpack.cpp).
 """
 import ctypes
 import os
