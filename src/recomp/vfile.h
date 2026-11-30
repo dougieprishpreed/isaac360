@@ -35,6 +35,7 @@ void vf_drain();
 bool vf_writing(const std::string& hostPath);
 // totals since start (the console's watchdog): opens, bytes the game read, bytes read from the drive
 void vf_stats(uint64_t* opens, uint64_t* bytes, uint64_t* disk);
+void vf_lock_states(bool* writesFree, bool* readersFree);   // the stall report: the writer's and readers' locks
 // the shared readers' cached blocks, in bytes
 uint32_t vf_cached_bytes();
 // ms spent reading the drive so far (shared readers)

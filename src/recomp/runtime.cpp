@@ -25,6 +25,7 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <unistd.h>
 #endif
 
 uint8_t* g_mem = 0;
@@ -190,27 +191,71 @@ std::vector<std::string> recomp_host_dirs(const std::string& p) {
 // milliseconds, and the 600-frame summary (sixty lines) held the game's thread ~600 ms. recomp_log_drain waits for
 // the queue (before an exit or a fatal stop), five seconds at most: a writer stuck in a frozen heap kept Back + Start
 // from quitting (boot 13). The writer holds the lock only to take the queue, never while it frees the lines.
+// On the console a write reaches the FAT driver's cache, not the drive: a console that froze and was switched off lost
+// the last seconds of the log (console boot 45 ended at a Continue's load with not one of the watchdog's lines, which
+// it logs every 5 s without frames). The writer flushes the file to the drive (fsync: NtFlushBuffersFile) a second
+// after it last wrote, or at once after a line that begins "watchdog" or "FATAL".
 static FILE* g_log = 0;
 static std::mutex g_logLock;
 static std::condition_variable g_logWake, g_logIdle;
 static std::deque<std::string> g_logQueue;
 static bool g_logWriter = false, g_logWriting = false;
 
+// the platform's thread placement, once recomp_run has it: the writer starts with the first line, before that
+static void (*volatile g_logPlace)(const char* role) = 0;
+
+static void log_sync() {
+#if !defined(_WIN32)
+    if (g_log) fsync(fileno(g_log));
+#endif
+}
+
 static void log_writer(void*) {
+    typedef std::chrono::steady_clock LogClock;
     std::unique_lock<std::mutex> l(g_logLock);
+    bool unsynced = false;
+    LogClock::time_point written = LogClock::now();
     for (;;) {
-        while (g_logQueue.empty()) g_logWake.wait(l);
+        while (g_logQueue.empty()) {
+            if (!unsynced) {
+                g_logWake.wait(l);
+                continue;
+            }
+            if (g_logWake.wait_until(l, written + std::chrono::seconds(1)) == std::cv_status::timeout &&
+                g_logQueue.empty()) {
+                g_logWriting = true;
+                l.unlock();
+                log_sync();
+                l.lock();
+                g_logWriting = false;
+                unsynced = false;
+                g_logIdle.notify_all();
+            }
+        }
         {
             std::deque<std::string> lines;
             lines.swap(g_logQueue);
             g_logWriting = true;
             l.unlock();
+            static bool placed = false;
+            if (!placed && g_logPlace) {                 // off the game's hardware thread (it never setjmps)
+                placed = true;
+                g_logPlace("io");
+            }
+            bool urgent = false;
             for (size_t i = 0; i < lines.size(); ++i) {
                 fputs(lines[i].c_str(), stdout);
                 if (g_log) fputs(lines[i].c_str(), g_log);
+                if (!lines[i].compare(0, 8, "watchdog") || !lines[i].compare(0, 5, "FATAL")) urgent = true;
             }
             fflush(stdout);
             if (g_log) fflush(g_log);
+            written = LogClock::now();
+            unsynced = true;
+            if (urgent) {
+                log_sync();
+                unsynced = false;
+            }
         }
         l.lock();
         g_logWriting = false;
@@ -229,8 +274,18 @@ void recomp_log(const char* fmt, ...) {
     std::string text(line);
     std::lock_guard<std::mutex> g(g_logLock);
     if (!g_logWriter) {
-        g_logWriter = true;
-        host_thread_start(log_writer, 0, 128u << 10);
+        g_logWriter = host_thread_start(log_writer, 0, 128u << 10, "io");
+        if (!g_logWriter) {
+            // no thread for the writer: this line written here (host_thread_start logs nothing, so no lock is taken
+            // again inside this one)
+            fputs(line, stdout);
+            fflush(stdout);
+            if (g_log) {
+                fputs(line, g_log);
+                fflush(g_log);
+            }
+            return;
+        }
     }
     g_logQueue.push_back(std::string());
     g_logQueue.back().swap(text);
@@ -241,7 +296,21 @@ void recomp_log_drain() {
     std::unique_lock<std::mutex> l(g_logLock);
     std::chrono::steady_clock::time_point until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!g_logQueue.empty() || g_logWriting)
-        if (g_logIdle.wait_until(l, until) == std::cv_status::timeout) break;
+        if (g_logIdle.wait_until(l, until) == std::cv_status::timeout) return;
+    log_sync();                                      // the writer is idle: the lines to the drive before an exit
+}
+
+bool recomp_log_try_drain(int ms) {
+    std::chrono::steady_clock::time_point until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    std::unique_lock<std::mutex> l(g_logLock, std::defer_lock);
+    while (!l.try_lock()) {
+        if (std::chrono::steady_clock::now() >= until) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    while (!g_logQueue.empty() || g_logWriting)
+        if (g_logIdle.wait_until(l, until) == std::cv_status::timeout) return false;
+    log_sync();
+    return true;
 }
 
 static uint32_t stack_scan_end(X86* c, uint32_t sp, uint32_t range);   // below: a stack scan's end
@@ -2163,23 +2232,30 @@ void recomp_longjmp(X86* c, uint32_t buf, uint32_t value) {
 
 // ------------------------------------------------------------------------------------------------ threads
 #if defined(_WIN32)
-void host_thread_start(void (*fn)(void*), void* arg, uint32_t stackBytes) {
+bool host_thread_start(void (*fn)(void*), void* arg, uint32_t stackBytes, const char* role) {
     (void)stackBytes;                                        // the PC's default (1 MB) has been enough
+    (void)role;
     std::thread t(fn, arg);
     t.detach();
+    return true;
 }
 #else
 struct HostThreadStart {
     void (*fn)(void*);
     void* arg;
+    const char* role;
 };
 static void* host_thread_main(void* p) {
     HostThreadStart s = *(HostThreadStart*)p;
     delete (HostThreadStart*)p;
+    // placed before anything runs on it (a move after a setjmp would leave the jump buffer the old core's r13); the
+    // threads given no role place themselves (guest threads, the packer, the mixer...)
+    if (s.role && g_cfg.threadStarted) g_cfg.threadStarted(s.role);
     s.fn(s.arg);
     return 0;
 }
-void host_thread_start(void (*fn)(void*), void* arg, uint32_t stackBytes) {
+// nothing logged here: recomp_log starts its writer through this with the log's lock taken
+bool host_thread_start(void (*fn)(void*), void* arg, uint32_t stackBytes, const char* role) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, stackBytes);
@@ -2187,9 +2263,12 @@ void host_thread_start(void (*fn)(void*), void* arg, uint32_t stackBytes) {
     HostThreadStart* s = new HostThreadStart;
     s->fn = fn;
     s->arg = arg;
-    if (pthread_create(&t, &attr, host_thread_main, s) == 0) pthread_detach(t);
-    else recomp_log("thread: pthread_create failed");
+    s->role = role;
+    const bool ok = pthread_create(&t, &attr, host_thread_main, s) == 0;
+    if (ok) pthread_detach(t);
+    else delete s;
     pthread_attr_destroy(&attr);
+    return ok;
 }
 #endif
 
@@ -2254,6 +2333,7 @@ static bool map_imports(Image& im) {
 
 int recomp_run(const RecompConfig& cfg) {
     g_cfg = cfg;
+    g_logPlace = cfg.threadStarted;
     if (cfg.logPath) g_log = fopen(cfg.logPath, "wt");
     std::set_new_handler(out_of_host_memory);
     g_mem_size = cfg.memSize;
@@ -2326,4 +2406,23 @@ int recomp_run(const RecompConfig& cfg) {
     x86_call(c, exe.entry);
     recomp_log("entry returned eax=%08x", c->r[0]);
     return (int)c->r[0];
+}
+
+// ------------------------------------------------------------------------------------------------ stall report
+const char* volatile g_mainStep = 0;
+
+// Each lock a stalled game may wait behind, tried without waiting from the console's watchdog: "taken" across two of
+// its reports (5 s apart) is held by a thread that is stuck, or by the game's thread while it is stuck itself.
+template <class M> static const char* lock_state(M& m) {
+    if (!m.try_lock()) return "taken";
+    m.unlock();
+    return "free";
+}
+void recomp_lock_states(char* out, size_t size) {
+    bool writes = false, readers = false;
+    vf_lock_states(&writes, &readers);
+    snprintf(out, size, "the log's %s, the guest heap's %s, the image cache's %s, the texture packer's %s, the file "
+             "writer's %s, the file readers' %s", lock_state(g_logLock), lock_state(g_heapLock),
+             hle_image_lock_free() ? "free" : "taken", gl_vk_pack_lock_free() ? "free" : "taken",
+             writes ? "free" : "taken", readers ? "free" : "taken");
 }

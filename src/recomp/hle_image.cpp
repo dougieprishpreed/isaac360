@@ -216,7 +216,10 @@ void disk_store(const std::string& key, const CachedImage& img) {
     ++g_diskWrites;
     recomp_log("image cache: %s to the drive (%ux%u, %u KB packed)", key.c_str(), img.tw, img.th,
                (unsigned)(img.packed->size() >> 10));
-    host_thread_start(disk_writer, w, 64u << 10);
+    if (!host_thread_start(disk_writer, w, 64u << 10, "io")) {
+        g_onDisk.erase(key);                        // no thread: written at a later load
+        delete w;
+    }
 }
 
 // the cached copy's pixels against the guest buffer's fresh ones (ISAAC360_IMAGE_CHECK)
@@ -260,6 +263,7 @@ extern "C" int hle_image_decode(X86* c) {
         }
     }
     if (!have && fromDisk) {
+        MainStep step("image cache: reading an image's copy from the drive");
         have = disk_load(key, img);
         std::lock_guard<std::mutex> l(g_lock);
         if (have) ++g_diskHits;
@@ -275,6 +279,7 @@ extern "C" int hle_image_decode(X86* c) {
     }
     // as the decode: the size, the format, the buffer (F_a230b0(2, &size64)), the upload with the buffer's pointer;
     // slots below the stack for the size and the buffer, the calls below them
+    MainStep step("image cache: a cached image made (its size, its buffer, its upload)");
     c->r[4] = esp - 64;
     c->r[1] = self;
     const uint32_t sizeArgs[3] = {img.w, img.h, img.w};
@@ -412,4 +417,10 @@ void hle_image_stats(uint64_t* hits, uint64_t* misses, uint64_t* hitBytes, size_
 void hle_image_trim_low() {
     std::lock_guard<std::mutex> l(g_lock);
     trim(g_bytes / 2);
+}
+
+bool hle_image_lock_free() {
+    if (!g_lock.try_lock()) return false;
+    g_lock.unlock();
+    return true;
 }

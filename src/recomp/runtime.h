@@ -103,6 +103,19 @@ X86* cpu_new_thread();
 
 void recomp_log(const char* fmt, ...);
 void recomp_log_drain();                    // waits until the log writer has written every line
+// the console's watchdog: as recomp_log_drain, but it never waits more than ms for the log's lock either (false: the
+// lock stayed taken, or lines are still unwritten)
+bool recomp_log_try_drain(int ms);
+// the locks a stalled game may be stuck behind, each "free" or "taken" (the watchdog's stall report)
+void recomp_lock_states(char* out, size_t size);
+// What the game's thread (the GL thread) is doing in host code that may wait: the GPU, the display, the texture
+// packer, the loading screen's present. The watchdog's stall report names it; MainStep sets it for a scope.
+extern const char* volatile g_mainStep;
+struct MainStep {
+    const char* prev;
+    explicit MainStep(const char* step) : prev(g_mainStep) { g_mainStep = step; }
+    ~MainStep() { g_mainStep = prev; }
+};
 [[noreturn]] void recomp_fatal(X86* c, const char* fmt, ...);
 void guest_backtrace(X86* c);
 
@@ -127,8 +140,11 @@ struct RecompConfig {
     RecompConfig() : memSize(0), logPath(0), reserveMemory(0), commitMemory(0), decommitMemory(0), freeMemory(0),
                      threadStarted(0) {}
 };
-// a host thread with a stack of its own size (guest threads, the audio mixer)
-void host_thread_start(void (*fn)(void*), void* arg, uint32_t stackBytes);
+// A host thread with a stack of its own size (guest threads, the audio mixer); false if none was made. Given a role,
+// the platform places it (RecompConfig::threadStarted) before fn runs: "io" for the threads that write files and the
+// log; without one fn places itself or stays where the kernel put it. On the console that is its creator's hardware
+// thread: the log's writer and the file writers shared the game's.
+bool host_thread_start(void (*fn)(void*), void* arg, uint32_t stackBytes, const char* role = 0);
 int recomp_run(const RecompConfig& cfg);
 void shims_after_load();                 // shims_all.cpp: guest-side set-up once memory exists
 const RecompConfig& recomp_config();
@@ -172,6 +188,8 @@ void hle_image_stats(uint64_t* hits, uint64_t* misses, uint64_t* hitBytes, size_
 void hle_image_store(const std::string& key, const std::shared_ptr<const std::vector<uint8_t> >& packed,
                      bool alpha);
 void hle_image_trim_low();                 // the console short of memory: the image cache halves
+bool hle_image_lock_free();                // the image cache's lock not taken (the stall report)
+bool gl_vk_pack_lock_free();               // gl_vk.cpp: the texture packer's lock not taken (the stall report)
 bool recomp_is_main_cpu(X86* c);           // the game's main thread (the first guest thread)
 uint64_t shims_main_lock_enters();         // critical sections the main thread entered so far
 double shims_main_sleep_ms();              // ms the main thread spent in Sleep so far (the game's own frame pacing)

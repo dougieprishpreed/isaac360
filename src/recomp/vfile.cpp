@@ -285,9 +285,9 @@ void writer_thread(void*) {
 // queues an operation (the caller holds g_writeLock)
 void push_write(WriteOp& op) {
     if (!g_writerStarted) {
-        g_writerStarted = true;
-        // a small stack, as the other host threads (a thread without a size takes the .xex's default)
-        host_thread_start(writer_thread, 0, 256u << 10);
+        // a small stack, as the other host threads (a thread without a size takes the .xex's default); off the game's
+        // hardware thread (none made: the next write tries again)
+        g_writerStarted = host_thread_start(writer_thread, 0, 256u << 10, "io");
     }
     ++g_pendingOps[op.file->key];
     g_writes.push_back(WriteOp());
@@ -401,6 +401,14 @@ void vf_trim(uint32_t idleCalls) {
             --g_cachedBlocks;
         }
     }
+}
+
+// the writer's and the readers' locks not taken (the console watchdog's stall report)
+void vf_lock_states(bool* writesFree, bool* readersFree) {
+    *writesFree = g_writeLock.try_lock();
+    if (*writesFree) g_writeLock.unlock();
+    *readersFree = g_readersLock.try_lock();
+    if (*readersFree) g_readersLock.unlock();
 }
 
 void vf_stats(uint64_t* opens, uint64_t* bytes, uint64_t* disk) {

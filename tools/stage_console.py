@@ -147,6 +147,9 @@ Files
   save\\              saves and the game's settings are written here
   isaac360.log       written each session (start-up, loads, slow frames): send it with a
                      problem report
+  isaac360_stall.log written when the game shows no new picture for 5 seconds (start-up,
+                     long loads, a freeze): send it too; after 60 seconds without a picture
+                     the game returns to the dashboard on its own
   isaac360_args.txt  options: --mem MB (address space for the game); a line ISAAC360_DISPLAY=720p
                      keeps the picture at 1280x720 when the console is set to 1080p; a line
                      ISAAC360_DEADZONE=N sets the sticks' dead zone in percent (default 24; 100

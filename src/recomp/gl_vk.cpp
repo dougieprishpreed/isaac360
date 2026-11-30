@@ -729,6 +729,7 @@ void end_pass() {
 // submits what is recorded and waits for it (read-backs, full rings); recording continues in the same frame
 void flush_wait() {
     if (!g_recording) return;
+    MainStep step("gl_vk: waiting for the GPU (what is recorded, submitted)");
     end_pass();
     Frame& f = g_frames[g_frame];
     vkEndCommandBuffer(f.cmd);
@@ -874,6 +875,7 @@ void run_now(void (*fn)(VkCommandBuffer, void*), void* arg) {
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     vkQueueSubmit(g_queue, 1, &si, VK_NULL_HANDLE);
+    MainStep step("gl_vk: waiting for the GPU (one-time commands)");
     vkQueueWaitIdle(g_queue);
 }
 
@@ -1900,8 +1902,17 @@ void packer_thread(void*) {
 
 void collect_packed();
 
+}  // namespace
+bool gl_vk_pack_lock_free() {
+    if (!g_packLock.try_lock()) return false;
+    g_packLock.unlock();
+    return true;
+}
+namespace {
+
 // the game's thread waits until the packer holds no more than limit bytes of raw pixels besides adding (or none)
 void wait_for_packer(size_t limit, size_t adding) {
+    MainStep step("gl_vk: waiting for the texture packer");
     collect_packed();
     while (g_packerStarted && g_packHeld && g_packHeld + adding > limit) {
         {
@@ -2239,6 +2250,7 @@ void widen_alpha(Texture& t) {
 // run drew its textures, and the run's deleted textures waited for frames that weren't coming; when this took only
 // textures idle for two frames and gave up with none, the menu's load ran the console out of memory (boot 35).
 bool reclaim_images() {
+    MainStep step("gl_vk: images given back (memory short)");
     guest_heap_give_back();                              // the guest heap's free runs go back first while memory is short
     release_kept_raw(0);
     uint64_t freed = g_poolBytes, pending = 0;
@@ -2320,6 +2332,7 @@ void check_free_memory(size_t coming, bool frameEnd) {
     const bool again = !g_reliefFrame || before + RELIEF_STEP <= g_reliefLeft ||
                        gl_frame_count() - g_reliefFrame >= RELIEF_FRAMES;
     if (spent || (before < LOW_FREE + coming && again)) {
+        MainStep step("gl_vk: memory made (free memory short)");
         busy = true;
         g_reserveUsesSeen = uses;
         wait_for_packer(0, 0);
@@ -4107,6 +4120,7 @@ void next_frame() {
     g_frame = (g_frame + 1) % FRAMES;
     Frame& f = g_frames[g_frame];
     WaitClock::time_point t0 = WaitClock::now();
+    MainStep step("gl_vk: waiting for the GPU (a frame's fence)");
     vkWaitForFences(g_dev, 1, &f.fence, VK_TRUE, ~0ull);
     g_waitFence += since(t0);
     vkResetFences(g_dev, 1, &f.fence);
@@ -4310,6 +4324,7 @@ static bool read_bgra(Image& im, std::vector<uint8_t>& bgra, int& w, int& h) {
 }
 
 void gl_vk_wait_idle() {
+    MainStep step("gl_vk: waiting for the GPU (idle)");
     if (g_ready) vkQueueWaitIdle(g_queue);
 }
 
@@ -4404,6 +4419,7 @@ static void present_frame(bool injected) {
     Frame& f = g_frames[g_frame];
     uint32_t image = 0;
     WaitClock::time_point t0 = WaitClock::now();
+    MainStep step("gl_vk: presenting (an image of the display's, the submit, the present)");
     bool show = g_swapchain && g_defColor.image &&
                 vkAcquireNextImageKHR(g_dev, g_swapchain, ~0ull, f.acquired, VK_NULL_HANDLE, &image) == VK_SUCCESS;
     g_waitAcquire += since(t0);
@@ -4672,6 +4688,7 @@ bool gl_vk_replay(const uint32_t* from, const uint32_t* to, int n) {
                 v[3] = t.wrapT;
             }
     }
+    MainStep step("gl_vk: the loading screen's frame drawn again");
     g_replaying = true;
     begin_recording();
     end_pass();                                     // the game's next draw begins a pass that loads its target

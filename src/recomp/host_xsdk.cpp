@@ -19,8 +19,10 @@
 #include <xsdk/log.h>
 #include <xsdk/thread.h>
 #include <xsdk/xam.h>
+#include <fcntl.h>
 #include <malloc.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -178,12 +180,14 @@ bool ReadPad(int index, HostPad* out) {
 // ------------------------------------------------------------------------------------------------ threads
 // hardware threads: the game alone on core 0 (thread 0; its twin, 1, holds nothing busy, as two threads on one core
 // share its pipeline), the game's other threads and the sound effects loader on core 1 (2 and 3), the OpenAL mixer
-// on 2, the audio feeder on 4 (where the kernel's audio callback runs), the watchdog and the profiler on 5
+// on 2, the audio feeder on 4 (where the kernel's audio callback runs), the watchdog, its reporter, the profiler and
+// the threads that write files and the log ("io": they wait on the drive) on 5. A thread starts on its creator's
+// hardware thread: the log's writer and the file writers ran on the game's (0) until boot 46.
 void ThreadStarted(const char* role) {
     static volatile int next = 0;
     if (!strcmp(role, "main")) xsdk_thread_move(0);
     else if (!strcmp(role, "audio")) xsdk_thread_move(2);
-    else if (!strcmp(role, "profiler")) xsdk_thread_move(5);
+    else if (!strcmp(role, "profiler") || !strcmp(role, "io")) xsdk_thread_move(5);
     else xsdk_thread_move(2 + (__sync_fetch_and_add(&next, 1) % 2));
 }
 
@@ -281,16 +285,160 @@ void HostHeapParts(uint32_t* arena, uint32_t* inUse, uint32_t* big, uint32_t* fa
     *fallbackBytes = (uint32_t)bytes;
 }
 
-void LogLine(const char* line) { recomp_log("%s", line); }
-
 void Quit() {
     vf_drain();                         // the files the game wrote reach the drive
     recomp_log_drain();
     _exit(0);
 }
 
+// ---- stalls: no frame for 5 s or more
+// Console boot 45 froze at a Continue's load and left nothing: no watchdog line, though the watchdog logs one every
+// 5 s without frames. Its lines went through recomp_log (the log's lock, the C heap, the writer thread) into the FAT
+// driver's cache, and a console switched off loses what the cache held; a lock or the C heap held by a stuck thread
+// would have stopped the watchdog too, and with it Back + Start. Now:
+//   - the watchdog's own loop takes no lock and writes nothing: the pads, the frame count, and the title's end after
+//     ISAAC360_STALL_QUIT_S (default 60, 0: never) seconds without a frame (the longest a console load has run without
+//     one is ~20 s: the first frames at start-up), back to the dashboard instead of a frozen picture;
+//   - the reporter, a thread beside it, writes each stall's report into isaac360_stall.log (a file of its own,
+//     flushed to the drive after each part) and default.log: where the game's thread is in host code (g_mainStep), each
+//     guest thread's shim and stack, which locks are taken, then whether the C heap answers (a malloc; if it never
+//     does, the file ends at the question), and only then into isaac360.log as before.
+enum { kStallReport = 5000, kStallLines = 10 };
+std::atomic<uint32_t> g_reportAsk(0), g_reportDone(0);   // reports asked for and written
+volatile int g_reportStill = 0;                          // the stall's ms, and its frame, for the asked report
+volatile uint32_t g_reportFrame = 0;
+volatile int g_reportQuit = 0;                           // the title ends: >0 a stall of that many s, -1 Back + Start
+int g_stallFd = -1;
+int g_stallReports = 0;
+char g_stallLines[kStallLines][512];                     // a report's thread lines, for isaac360.log after
+int g_stallLineCount = 0;
+
+void StallWrite(const char* line) {
+    xsdk_log_write("%s", line);
+    if (g_stallFd < 0) {
+        g_stallFd = open("isaac360_stall.log", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (g_stallFd >= 0) {
+            char head[160];
+            int n = snprintf(head, sizeof(head), "isaac360 %s: stalls (no frame for %d ms or more)\n", ISAAC_GIT_COMMIT,
+                             (int)kStallReport);
+            (void)!write(g_stallFd, head, (size_t)n);
+        }
+    }
+    if (g_stallFd >= 0) {
+        (void)!write(g_stallFd, line, strlen(line));
+        (void)!write(g_stallFd, "\n", 1);
+    }
+}
+
+void StallLine(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void StallLine(const char* fmt, ...) {
+    char buf[512];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, a);
+    va_end(a);
+    StallWrite(buf);
+}
+
+void StallSync() {
+    if (g_stallFd >= 0) fsync(g_stallFd);
+}
+
+void StallThreadLine(const char* line) {
+    StallWrite(line);
+    if (g_stallLineCount < kStallLines) {
+        strncpy(g_stallLines[g_stallLineCount], line, sizeof(g_stallLines[0]) - 1);
+        g_stallLines[g_stallLineCount][sizeof(g_stallLines[0]) - 1] = 0;
+        ++g_stallLineCount;
+    }
+}
+
+// the title is ending: the last lines to the drive (here, not on the watchdog, which leaves after 3 s whatever the
+// drive does)
+void FinalFlush() {
+    recomp_log_try_drain(1500);
+    xsdk_log_close();
+}
+
+void StallReport(int still, uint32_t frame, int quit) {
+    if (quit < 0) {
+        xsdk_log_write("no frame ended within 3 s of the quit: quitting from the watchdog");
+        FinalFlush();
+        return;
+    }
+    if (quit > 0) {
+        StallLine("stall: no frame for %d s at frame %u: the title ends, back to the dashboard (ISAAC360_STALL_QUIT_S=%d; "
+                  "0 waits on)", still / 1000, frame, quit);
+        StallSync();
+        FinalFlush();
+        return;
+    }
+    uint64_t opens, bytes, disk;
+    vf_stats(&opens, &bytes, &disk);
+    const char* step = g_mainStep;
+    StallLine("stall %d: no frame for %d ms at frame %u; heap %u MB, free %u MB, %llu opens, read %llu MB (%llu MB from "
+              "the drive)", ++g_stallReports, still, frame, guest_heap_used() >> 20, FreeMemory() >> 20,
+              (unsigned long long)opens, (unsigned long long)(bytes >> 20), (unsigned long long)(disk >> 20));
+    StallLine("  the game's thread in host code: %s", step ? step : "nothing marked (game code, or a shim below)");
+    g_stallLineCount = 0;
+    recomp_sample_threads(StallThreadLine);
+    char locks[400];
+    recomp_lock_states(locks, sizeof(locks));
+    StallLine("  locks: %s", locks);
+    StallLine("  the C heap: asked for a block...");
+    StallSync();
+    void* volatile probe = malloc(64);               // volatile: GCC drops a malloc whose block nothing uses
+    free(probe);
+    StallLine("  the C heap: answered");
+    StallSync();
+    // the log as before, now that the C heap answers, if its lock is free (else it is the stuck one)
+    char logLock[400];
+    recomp_lock_states(logLock, sizeof(logLock));
+    if (strncmp(logLock, "the log's free", 14) != 0) return;
+    recomp_log("watchdog: no frame for %d ms at frame %u; heap %u MB, free %u MB, %llu opens, read %llu MB (%llu MB from "
+               "the drive); the game's thread in host code: %s", still, frame, guest_heap_used() >> 20,
+               FreeMemory() >> 20, (unsigned long long)opens, (unsigned long long)(bytes >> 20),
+               (unsigned long long)(disk >> 20), step ? step : "nothing marked");
+    for (int i = 0; i < g_stallLineCount; ++i) recomp_log("%s", g_stallLines[i]);
+    recomp_log("  locks: %s", locks);
+}
+
+void* Reporter(void*) {
+    xsdk_thread_move(5);
+    uint32_t done = 0;
+    for (;;) {
+        timespec ts = {0, 50000000};
+        nanosleep(&ts, 0);
+        const uint32_t ask = g_reportAsk.load();
+        if (ask == done) continue;
+        done = ask;
+        StallReport(g_reportStill, g_reportFrame, g_reportQuit);
+        g_reportDone.store(done);
+    }
+    return 0;
+}
+
+void AskReport(int still, uint32_t frame, int quit) {
+    g_reportStill = still;
+    g_reportFrame = frame;
+    g_reportQuit = quit;
+    g_reportAsk.fetch_add(1);
+}
+
+// the title ends once the reporter has flushed the logs, or after 3 s
+[[noreturn]] void EndTitle(int still, uint32_t frame, int quit, int code) {
+    AskReport(still, frame, quit);
+    const uint32_t asked = g_reportAsk.load();
+    for (int i = 0; i < 60 && g_reportDone.load() != asked; ++i) {
+        timespec wait = {0, 50000000};
+        nanosleep(&wait, 0);
+    }
+    _exit(code);
+}
+
 void* Watchdog(void*) {
     xsdk_thread_move(5);
+    static const int quitAfterS = getenv("ISAAC360_STALL_QUIT_S") ? atoi(getenv("ISAAC360_STALL_QUIT_S")) : 60;
     uint32_t last = gl_frame_count();
     int still = 0, quitHeld = 0, quitWaited = 0;
     for (;;) {
@@ -303,34 +451,24 @@ void* Watchdog(void*) {
             memset(&p, 0, sizeof(p));
             if (ReadPad(i, &p)) held |= p.buttons;
         }
-        quitHeld = !xsdk_system_ui_open() && (held & 0x0020) && (held & 0x0010) ? quitHeld + 1 : 0;
+        const bool guide = xsdk_system_ui_open();
+        quitHeld = !guide && (held & 0x0020) && (held & 0x0010) ? quitHeld + 1 : 0;
         if (quitHeld >= 20 && !g_quitRequested.load()) {
-            recomp_log("Back + Start held, quitting");
-            g_quitRequested.store(true);
+            g_quitRequested.store(true);             // first: a log stuck behind a lock must not keep the game running
+            xsdk_log_write("Back + Start held, quitting");
         }
         // a game that doesn't reach its frame's end (loading, stuck) goes anyway
-        if (g_quitRequested.load() && ++quitWaited > 30) {
-            recomp_log("no frame ended within 3 s of the quit: quitting from the watchdog");
-            recomp_log_drain();
-            _exit(0);
-        }
+        if (g_quitRequested.load() && ++quitWaited > 30) EndTitle(still, gl_frame_count(), -1, 0);
         gl_note_free_memory(FreeMemory());           // the frame lines' lowest free memory, loads included
         uint32_t f = gl_frame_count();
-        if (f != last) {
+        if (f != last || guide) {                    // the Guide open: the game may wait for it
             last = f;
             still = 0;
             continue;
         }
         still += 100;
-        if (still % 5000 == 0) {
-            // loading slowly or stuck: the file counters move while it loads, the stacks show where it is
-            uint64_t opens, bytes, disk;
-            vf_stats(&opens, &bytes, &disk);
-            recomp_log("watchdog: no frame for %d ms at frame %u; heap %u MB, free %u MB, %llu opens, read %llu MB "
-                       "(%llu MB from the drive)", still, f, guest_heap_used() >> 20, FreeMemory() >> 20,
-                       (unsigned long long)opens, (unsigned long long)(bytes >> 20), (unsigned long long)(disk >> 20));
-            recomp_sample_threads(LogLine);
-        }
+        if (quitAfterS > 0 && still >= quitAfterS * 1000) EndTitle(still, f, quitAfterS, 5);
+        if (still % kStallReport == 0) AskReport(still, f, 0);   // loading slowly or stuck: where it is
     }
     return 0;
 }
@@ -408,7 +546,8 @@ void* GameMain(void*) {
     g_hostReserveUses = ReserveUses;
     spire_alloc_failed = ReserveReleaseC;
 
-    pthread_t watchdog;
+    pthread_t watchdog, reporter;
+    if (pthread_create(&reporter, 0, Reporter, 0) == 0) pthread_detach(reporter);
     if (pthread_create(&watchdog, 0, Watchdog, 0) == 0) pthread_detach(watchdog);
     xsdk_system_ui_open();                           // starts listening for the Guide
 

@@ -637,7 +637,10 @@ void load_frames_chore() {
     ++s.chances;
     double ran = std::chrono::duration<double, std::milli>(now - s.presented).count();
     static const int stallMs = getenv("ISAAC360_LOAD_STALL_MS") ? atoi(getenv("ISAAC360_LOAD_STALL_MS")) : 0;
-    if (stallMs > 0 && ran > 100.0 && s.stalls < 20) {
+    // ISAAC360_LOAD_STALL_AFTER_MS=N: the stalls from N ms into the frame (default 100; 0: a PC Continue's short load
+    // stretched like the console's, so the drawing is presented in the middle of it)
+    static const double stallAfter = getenv("ISAAC360_LOAD_STALL_AFTER_MS") ? atof(getenv("ISAAC360_LOAD_STALL_AFTER_MS")) : 100.0;
+    if (stallMs > 0 && ran > stallAfter && s.stalls < 20) {
         ++s.stalls;
         std::this_thread::sleep_for(std::chrono::milliseconds(stallMs / 20));
     }
