@@ -330,6 +330,21 @@ void gl_vk_shot(uint32_t frame) {
     if (g_videoShotFrames && --g_videoShotFrames == 0) g_namedShot = "video";
     if (!g_namedShot.empty()) {
         if (gl_vk_read_frame(px, w, h)) write_bmp_later(recomp_out_dir() + "/shot_" + g_namedShot + ".bmp", px, w, h);
+        // ISAAC360_SHOT_TARGETS=rooms: the room's 1024x512 targets too (its walls and floor, drawn once at its load:
+        // console boots 47-55 lost a room's top wall after some Continues)
+        static const bool rooms = getenv("ISAAC360_SHOT_TARGETS") && !strcmp(getenv("ISAAC360_SHOT_TARGETS"), "rooms");
+        if (rooms) {
+            std::vector<uint32_t> names = gl_vk_targets();
+            for (size_t i = 0; i < names.size(); ++i) {
+                std::vector<uint8_t> tp;
+                int tw = 0, th = 0;
+                if (gl_vk_read_texture(names[i], tp, tw, th) && tw == 1024 && th == 512) {
+                    char suffix[32];
+                    snprintf(suffix, sizeof(suffix), "_tex%u.bmp", names[i]);
+                    write_bmp_later(recomp_out_dir() + "/shot_" + g_namedShot + suffix, tp, tw, th);
+                }
+            }
+        }
         g_namedShot.clear();
     }
     if (!shots.count(frame)) return;

@@ -95,8 +95,23 @@ bool lz_decompress(const uint8_t* src, size_t srcLen, uint8_t* dst, size_t n) {
             } while (b == 255);
         }
         if (!offset || offset > o || n - o < len) return false;
-        const uint8_t* m = dst + o - offset;
-        for (size_t k = 0; k < len; ++k) dst[o + k] = m[k];   // overlapping copies repeat the pattern
+        // overlapping copies repeat the pattern. In blocks, not a byte at a time: the font pages' long zero runs
+        // (offset 1) took an 8 MB page 1.1-1.4 s to unpack on the console (boot 55's menu hitches)
+        uint8_t* d = dst + o;
+        const uint8_t* m = d - offset;
+        if (offset == 1) {
+            memset(d, m[0], len);
+        } else if (offset >= len) {
+            memcpy(d, m, len);
+        } else {
+            memcpy(d, m, offset);                            // one period, then the written part doubled
+            size_t k = offset;
+            while (k < len) {
+                size_t c = len - k < k ? len - k : k;        // k is a multiple of the period until the last copy
+                memcpy(d + k, d, c);
+                k += c;
+            }
+        }
         o += len;
     }
     return o == n;

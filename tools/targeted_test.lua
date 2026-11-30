@@ -2,8 +2,8 @@
 -- seed GXX8 62M6, each step on the screen and in the log ("isaac360 targeted test: ..."), the player unhurt:
 --   1. a room's top wall lost after a Continue (console boots 47, 53, 54; not seen on the PC): Exits and Continues in
 --      the Void's start room (4), Gehenna's boss room (4) and the Burning Basement's boss room (3), a picture 2 s after
---      each (shot_wall_<floor>_<n>.bmp) and the room as entered (_0); isaac360_args.txt's ISAAC360_TRACE_LOADS keeps
---      each load frame's passes and draws in the log;
+--      each (shot_wall_<floor>_<n>.bmp, with the room's 1024x512 targets: _tex<name>.bmp) and the room as entered (_0);
+--      isaac360_args.txt's ISAAC360_TRACE_LOADS keeps each Continue's load frame's passes and draws in the log;
 --   2. Downpour's boss fought for 30 s with no pictures taken (the hitch at its projectile);
 --   3. Hush for 70 s, its health stepped down to 60, 30 and 10% so its later phases come;
 --   4. mass deaths: the Death card among twenty Gapers, Mama Mega!, a boss killed (Dross's: its gibs);
@@ -105,7 +105,7 @@ step(60, nil, function() player():UseActiveItem(CollectibleType.COLLECTIBLE_MAMA
 step(240, nil, start_room)
 step(30, nil, function() T.floor = "dross" Isaac.ExecuteCommand("stage 1d") end)
 step(60, "Dross's boss killed after 5 s (its gibs)", boss_room)
-step(150, nil, kill_all)
+for _ = 1, 12 do step(15, nil, kill_all) end         -- again until it is dead (a boss in parts outlives one kill)
 step(240, nil, start_room)
 
 -- 5. the title screen

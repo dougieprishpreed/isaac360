@@ -24,8 +24,8 @@ Dross, the Burning Basement and the Flooded Caves, and a room of Gapers with a p
 and Wavy Cap), --targeted-test tools/targeted_test.lua (a new run on Hard, restarted on the seed GXX8 62M6, plays
 itself for ~8 minutes: Exits and Continues where a room's top wall went missing, Downpour's boss, Hush's later phases,
 mass deaths, then the title screen) to an overlay copy of the game's resources/scripts/main.lua in save/overlay;
-staging without any removes that copy. --targeted-test also adds the line ISAAC360_TRACE_LOADS=12 to isaac360_args.txt
-(each load frame's passes and draws in the log, gl_vk.cpp), which staging without it takes out, as it does the old
+staging without any removes that copy. --targeted-test also adds the lines ISAAC360_TRACE_LOADS=40 and ISAAC360_SHOT_TARGETS=rooms to
+isaac360_args.txt (each Continue's load frame's passes and draws in the log, the room's targets with its pictures), which staging without it takes out, as it does the old
 ISAAC360_ALLOC_SITES=1.
 Players get the same folder from tools/convert/360convert.py (360convert.exe) and their own default.xex.
 
@@ -161,7 +161,9 @@ def main():
         with open(args_file, 'w', newline='\r\n') as f:
             f.write('--mem 320\n')
     set_arg_line(args_file, 'ISAAC360_ALLOC_SITES=1', False)
-    set_arg_line(args_file, 'ISAAC360_TRACE_LOADS=12', args.targeted_test)
+    set_arg_line(args_file, 'ISAAC360_TRACE_LOADS=12', False)
+    set_arg_line(args_file, 'ISAAC360_TRACE_LOADS=40', args.targeted_test)
+    set_arg_line(args_file, 'ISAAC360_SHOT_TARGETS=rooms', args.targeted_test)
     with open(os.path.join(args.out, 'README.txt'), 'w', newline='\r\n') as f:
         f.write(README)
     print('staged', os.path.abspath(args.out))

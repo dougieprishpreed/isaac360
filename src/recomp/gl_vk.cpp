@@ -447,11 +447,13 @@ FrameCounts g_counts, g_lastCounts;
 std::set<uint32_t> g_traceFrames;
 bool traced_frame() { return !g_traceFrames.empty() && g_traceFrames.count(gl_frame_count()); }
 // ISAAC360_TRACE_LOADS=N: every frame's passes, clears, draws and images made are kept in memory, and written out for
-// frames that ran LOAD_TRACE_MS or more (loads), N of them a session. Console boots 47, 53 and 54: a room's top wall
+// frames that ran LOAD_TRACE_MS or more and drew the loading screen again (a run's loads: Continues, new runs; not the
+// menu's, which used up boot 55's twelve), N of them a session. Console boots 47, 53 and 54: a room's top wall
 // missing after some Continues (the layer behind it showing), not seen on the PC: what the load frame drew.
 enum { LOAD_TRACE_MS = 250, LOAD_TRACE_LINES = 30000 };
 int g_loadTraceLeft = -1;                           // -1: not read yet
 std::vector<std::string> g_loadTrace;
+bool g_loadTraceReplayed = false;                   // the frame drew the loading screen again
 bool load_tracing() {
     if (g_loadTraceLeft < 0) g_loadTraceLeft = getenv("ISAAC360_TRACE_LOADS") ? atoi(getenv("ISAAC360_TRACE_LOADS")) : 0;
     return g_loadTraceLeft > 0;
@@ -469,8 +471,10 @@ void trace_out(const char* fmt, ...) {
 }
 // at each frame's end: a load frame's trace written, any other frame's dropped
 void load_trace_frame_end(double frameMs) {
+    const bool replayed = g_loadTraceReplayed;
+    g_loadTraceReplayed = false;
     if (!load_tracing() || g_loadTrace.empty()) return;
-    if (frameMs >= LOAD_TRACE_MS) {
+    if (frameMs >= LOAD_TRACE_MS && replayed) {
         --g_loadTraceLeft;
         recomp_log("load trace: frame %u ran %.0f ms, %u lines follow", gl_frame_count(), frameMs,
                    (unsigned)g_loadTrace.size());
@@ -4862,6 +4866,7 @@ bool gl_vk_replay(const uint32_t* from, const uint32_t* to, int n) {
     MainStep step("gl_vk: the loading screen's frame drawn again");
     if (tracing()) trace_out("trace: the loading screen's last frame drawn again (%u commands), the game's pass ended",
                              (unsigned)r.n);
+    g_loadTraceReplayed = true;
     g_replaying = true;
     begin_recording();
     end_pass();                                     // the game's next draw begins a pass that loads its target
