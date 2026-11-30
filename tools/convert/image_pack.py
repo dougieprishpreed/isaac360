@@ -3,8 +3,8 @@
 Every 8-bit RGBA PNG in the game's archives, decoded as the game's ImagePng decode leaves it for its
 upload and packed as the runtime packs a texture (tools/convert/imgpack.cpp says how), so the console makes each such
 image from the pack at its first load instead of reading, inflating, unfiltering and premultiplying it
-(src/recomp/hle_image.cpp). The file: "I360PAK1", the entry count (u32), the generator's version (u32), a spare u32,
-then 64-byte entries sorted by their first five words, then the packed pixels. An entry: the key (the name's two
+(src/recomp/hle_image.cpp). The file: "I360PAK1", the entry count (u32), the generator's version (u32), then 64-byte
+entries sorted by their first five words, then the packed pixels. An entry: the key (the name's two
 hashes, the file's size and checksum as the archive's table holds them, and the decoder's settings bits: 4,
 premultiplied alpha, which the console and the PC set), w, h, tw, th, format (8), the ratios w / tw and h / th (float
 bits), alpha (1: one byte a texel), the pixels' offset in the file and length, a spare word. Palette and RGB PNGs
@@ -33,12 +33,15 @@ sys.path.insert(0, os.path.join(ROOT, 'tools', 'recomp'))
 import archives  # noqa: E402
 
 MAGIC = b'I360PAK1'
-VERSION = 1                                         # a pack from another version is made again
+VERSION = 2                                         # a pack from another version is made again (2: languages)
 SETTINGS = 0x04                                     # hle_image.cpp key_of: settings & 0x0C (premultiplied, not sRGB)
 # the archives with the game's images, oldest first: a name in two of them is read from the later one (the runtime's
-# decodes in coverage and stress runs loaded no other copy). The language archives (afterbirth_jp.a ...) are read
-# only in their language and left to the game; animations, config, fonts and rooms hold no RGBA PNG.
+# decodes in coverage and stress runs loaded no other copy). Then every language's archives (afterbirth_jp.a,
+# repentance_de.a ...), read in that language over the others: all their images go in, each under its own key (its
+# size and checksum differ from the English file's), so every language loads from the pack. Animations, config, fonts
+# and rooms hold no RGBA PNG.
 ARCHIVES = ['graphics.a', 'afterbirth.a', 'afterbirthp.a', 'repentance.a']
+LANGUAGE_PREFIXES = ('afterbirth_', 'afterbirthp_', 'repentance_')
 PNG_SIG = b'\x89PNG\r\n\x1a\n'
 
 
@@ -142,16 +145,21 @@ def pack_image(dll, w, h, interlaced, rows):
         dll.ip_free(p)
 
 
-def archive_list(packed):
+def archive_list(packed, languages=True):
     """ARCHIVES in a resources/packed folder, or in several (a later folder's archive replaces one of the same name:
-    staging's converted archives over the game's), oldest first."""
-    found = {}
+    staging's converted archives over the game's), oldest first; then the language archives, by name."""
+    found, lang = {}, {}
     for folder in ([packed] if isinstance(packed, str) else packed):
         for name in ARCHIVES:
             p = os.path.join(folder, name)
             if os.path.isfile(p):
                 found[name] = p
-    return [found[n] for n in ARCHIVES if n in found]
+        for p in glob.glob(os.path.join(folder, '*_*.a')):
+            name = os.path.basename(p).lower()
+            if name.startswith(LANGUAGE_PREFIXES):
+                lang[name] = p
+    out = [found[n] for n in ARCHIVES if n in found]
+    return out + [lang[n] for n in sorted(lang)] if languages else out
 
 
 def made_by(pack):
@@ -177,12 +185,24 @@ def build(packed, pack, jobs=None, log=print):
     dll = helper()
     jobs = jobs or min(16, os.cpu_count() or 4)
     latest = {}                                     # a name's copy in the latest archive (ARCHIVES) is the one read
-    for path in archive_list(packed):
+    for path in archive_list(packed, languages=False):
         with open(path, 'rb') as f:
             version, table = archives.read_table(f, path)
         for e in table:
             latest[e[:2]] = (path, version, e)
-    work = sorted(latest.values(), key=lambda w: (w[0], w[2][2]))
+    work = list(latest.values())
+    have = set((e[0], e[1], e[3], e[4]) for _, _, e in work)
+    langs = archive_list(packed)[len(archive_list(packed, languages=False)):]
+    for path in langs:                              # each language's files under their own keys
+        with open(path, 'rb') as f:
+            version, table = archives.read_table(f, path)
+        for e in table:
+            k = (e[0], e[1], e[3], e[4])
+            if k not in have:
+                have.add(k)
+                work.append((path, version, e))
+    log('  %d archives (%d of them languages), %d files' % (len(archive_list(packed)), len(langs), len(work)))
+    work.sort(key=lambda w: (w[0], w[2][2]))
     local = threading.local()
     counts = {'other': 0, 'bad': 0, 'done': 0}
     lock = threading.Lock()

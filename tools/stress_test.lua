@@ -14,14 +14,23 @@
 --   4. Womb II: Mom's Heart's room, the heart killed after a few seconds; then the player walks into the big chest it
 --      leaves, for the ending's video, the credits and the way back to the menu (no damage until the run ends).
 -- Each room it visits is saved as a picture a few seconds in (shot_<floor>_<room>.bmp beside the XEX, written on a
--- thread of its own), and the ending's video 3 s in (shot_video.bmp), to compare the console's picture run to run.
+-- thread of its own), the room each Continue returns to 2 s in (shot_continue_<n>.bmp), and the ending's video 3 s in
+-- (shot_video.bmp), to compare the console's picture run to run. A new run on Hard after the test (or in the middle of
+-- it) starts the test again from the beginning, so it can be run twice in one session.
 -- The Exits go through the pad: the script prints the presses ("isaac360 pad: ...", shims_input.cpp: pause, down to
 -- Exit Game, A, then A on the main menu's Continue), since the game's Lua runs only in a run. The game's own log and the
 -- runtime's memory lines show what each step cost. The player takes no damage until the end. Other difficulties are
 -- left alone. Appended to an overlay copy of the game's resources/scripts/main.lua in save/overlay.
 local isaac360Stress = RegisterMod("isaac360 stress test", 1)
 local stress = {updates = -1, step = 0, label = "", waiting = false, waitedFrom = 0, exits = 0, killing = 0,
-                killed = false, seedTries = 0, needSeed = false}
+                killed = false, seedTries = 0, needSeed = false, runs = 0, shotAt = -1, shotName = ""}
+
+-- the test's state before a run starts it (again)
+local function reset()
+    stress.updates, stress.step, stress.label = -1, 0, ""
+    stress.waiting, stress.waitedFrom, stress.exits = false, 0, 0
+    stress.killing, stress.killed, stress.shotAt = 0, false, -1
+end
 local SEED = "GXX8 62M6"
 
 local function say(s)
@@ -245,22 +254,29 @@ isaac360Stress:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, function(_, contin
         if stress.waiting then
             stress.waiting = false
             say("continued after Exit " .. stress.exits)
+            -- the room the Continue returns to, 2 s in (console boots 47 and 53: its top wall missing after one)
+            stress.shotAt, stress.shotName = stress.updates + 60, "continue_" .. stress.exits
         end
         return
     end
-    if stress.updates ~= -1 then                    -- a new run in the middle: the test stops
-        if stress.updates >= 0 then say("a new run began instead of a Continue: the test stops") end
-        stress.updates, stress.label = -2, ""
+    if stress.updates >= 0 and Game().Difficulty ~= Difficulty.DIFFICULTY_HARD then
+        say("a run on another difficulty: the test stops")
+        reset()
+        stress.label = ""
         return
     end
     if Game().Difficulty ~= Difficulty.DIFFICULTY_HARD then return end
     if Game():GetSeeds():GetStartSeedString() ~= SEED and stress.seedTries < 3 then
+        reset()                                     -- a new run (the first, or after the test): on the test's seed
         stress.seedTries = stress.seedTries + 1
         stress.needSeed = true                      -- the debug console's seed command, at the next update
         return
     end
+    reset()
+    stress.seedTries = 0
+    stress.runs = stress.runs + 1
     stress.updates, stress.step = 0, 1
-    say("starting (about 15 minutes; the controller can be put down)")
+    say("starting, run " .. stress.runs .. " this session (about 16 minutes; the controller can be put down)")
 end)
 
 isaac360Stress:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
@@ -277,6 +293,10 @@ isaac360Stress:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
         say("Exit " .. stress.exits .. " did not happen: going on")
     end
     stress.updates = stress.updates + 1
+    if stress.shotAt >= 0 and stress.updates >= stress.shotAt then
+        stress.shotAt = -1
+        Isaac.DebugString("shot: " .. stress.shotName)
+    end
     if stress.killing > 0 then                      -- Mom's Heart's room: its enemies killed, the heart among them
         stress.killing = stress.killing - 1
         local alive = false

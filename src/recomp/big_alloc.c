@@ -364,6 +364,28 @@ void* __wrap_calloc(size_t count, size_t size) {
     }
 }
 
+/* isaac360: aligned blocks (the link wraps memalign; xsdk's posix_memalign calls it). vulkan4xenon's cached memory is
+   memalign(128, n): the GL layer's upload staging (an 8 MB font page's at start-up) and its rings. Unwrapped, they
+   came from newlib's heap, which keeps the top it grows to: console boot 53 had 30 MB of newlib in use at frame 3,
+   20 MB of it out of sight of the call-site record, and 15-18 MB later. A big one now takes the kernel's pages
+   (64 KB-aligned), given back whole by free. */
+void* __real_memalign(size_t align, size_t n);
+
+void* __wrap_memalign(size_t align, size_t n) {
+    int tried = 0;
+    for (;;) {
+        if (n >= BIG && align <= BIG) {
+            void* p = pages(n);
+            if (p) return p;
+            ++g_fallbacks;
+            g_fallbackBytes += n;
+        }
+        void* p = __real_memalign(align, n);
+        if (p && g_recording) site_record(p, n);
+        if (p || !n || !retry_after_failure(&tried)) return p;
+    }
+}
+
 /* a big block moved into a new one of n bytes (had: its size) */
 static void* big_realloc(void* p, size_t had, size_t n) {
     if (n <= had && n >= BIG) return p;

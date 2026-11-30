@@ -151,7 +151,7 @@ FILE* g_packFile = 0;
 #else
 int g_packFd = -1;
 #endif
-uint64_t g_packHits = 0;
+uint64_t g_packHits = 0, g_packRereads = 0;   // images made from the pack; packed copies read again (gl_vk)
 
 uint32_t le32(const uint8_t* q) { return (uint32_t)q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24; }
 
@@ -578,6 +578,31 @@ void hle_image_store(const std::string& key, const std::shared_ptr<const std::ve
     g_bytes += packed->size();
     g_cache[key] = std::move(img);
     trim(budget());
+}
+
+// gl_vk.cpp: a texture of a file the pack holds may give its packed copy up while memory is short and read it from the
+// pack again when it needs its image (console boot 53: 25 MB of packed copies held in a load that found no memory)
+bool hle_image_in_pack(const std::string& key) {
+    if (key.empty()) return false;
+    std::lock_guard<std::mutex> l(g_lock);
+    return pack_find(key) != 0;
+}
+
+bool hle_image_pack_bytes(const std::string& key, std::vector<uint8_t>& out, bool* alpha) {
+    std::lock_guard<std::mutex> l(g_lock);
+    const PackEntry* e = pack_find(key);
+    if (!e) return false;
+    const uint32_t length = e->length & ~ALPHA_BIT;
+    out.resize(length);
+    if (!length || !pack_read(e->offset, length, &out[0])) return false;
+    *alpha = (e->length & ALPHA_BIT) != 0;
+    ++g_packRereads;
+    return true;
+}
+
+uint64_t hle_image_pack_rereads() {
+    std::lock_guard<std::mutex> l(g_lock);
+    return g_packRereads;
 }
 
 // the room lines' counts, and the cache's share of host memory

@@ -67,5 +67,5 @@ target_link_libraries(isaac360 PRIVATE guest_out guest_out_lua guest_out_msvcp i
 set_property(TARGET isaac360 APPEND PROPERTY LINK_DEPENDS "${VULKAN4XENON}/build/libvulkan4xenon.a")
 target_link_options(isaac360 PRIVATE "-Wl,--gc-sections,--no-warn-execstack,-Map,${CMAKE_CURRENT_BINARY_DIR}/isaac360.map")
 # big blocks from the kernel's pages, given back whole (src/recomp/big_alloc.c)
-target_link_options(isaac360 PRIVATE "-Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc,--wrap=_free_r,--wrap=_realloc_r,--wrap=sbrk")
+target_link_options(isaac360 PRIVATE "-Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc,--wrap=_free_r,--wrap=_realloc_r,--wrap=sbrk,--wrap=memalign")
 xsdk_add_xex(isaac360 TITLE_ID ${ISAAC_TITLE_ID} NAME "isaac360")

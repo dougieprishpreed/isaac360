@@ -179,6 +179,10 @@ struct Texture {
     // the image file its pixels are (hle_image.cpp), while nothing changed them: when the game deletes it, its image
     // waits in the reload pool for the next load of that file (next_pixels)
     std::string key;
+    // the file is in the prepared pack (game/images.i360pak): its packed copy (lz) can go while memory is short and is
+    // read from the pack again when an image is made (pack_copies_go, packed_pixels)
+    bool fromPack;
+    uint32_t pin;                       // g_drawPin: sampled by the draw being made (the last resort's eviction spares it)
 };
 
 struct Renderbuffer {
@@ -501,7 +505,8 @@ int find_memory(uint32_t bits, VkMemoryPropertyFlags need, VkMemoryPropertyFlags
     return fallback;
 }
 
-bool reclaim_images();
+bool reclaim_images(bool all);
+uint64_t pack_copies_go();
 uint64_t g_readPixels = 0;                          // glReadPixels calls so far (the room lines)
 uint64_t g_readPixelsWaited = 0;                    // those that waited for the GPU
 
@@ -523,7 +528,7 @@ bool make_buffer(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage, VkMemor
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = (uint32_t)type;
     bool got = type >= 0 && vkAllocateMemory(g_dev, &ai, 0, &b.mem) == VK_SUCCESS;
-    if (!got && type >= 0 && reclaim_images()) got = vkAllocateMemory(g_dev, &ai, 0, &b.mem) == VK_SUCCESS;
+    if (!got && type >= 0 && reclaim_images(false)) got = vkAllocateMemory(g_dev, &ai, 0, &b.mem) == VK_SUCCESS;
     if (!got) {
         recomp_log("gl_vk: no memory for a %u-byte buffer", (unsigned)size);
         vkDestroyBuffer(g_dev, b.buf, 0);
@@ -560,7 +565,7 @@ bool gl_vk_memory_pressure() {
     static bool busy = false;
     if (busy || !g_dev || std::this_thread::get_id() != g_glThread) return false;
     busy = true;
-    bool freed = reclaim_images();
+    bool freed = reclaim_images(false);
     busy = false;
     if (freed) log_once("gl_vk: guest memory short: idle textures gave their images back");
     return freed;
@@ -603,16 +608,57 @@ bool make_image(Image& im, int w, int h, VkFormat format, bool depth) {
     static const int failEvery = getenv("ISAAC360_FAIL_IMAGE_ALLOC") ? atoi(getenv("ISAAC360_FAIL_IMAGE_ALLOC")) : 0;
     static int allocs = 0;
     bool forcedFail = failEvery > 0 && ++allocs % failEvery == 0;
-    bool got = type >= 0 && !forcedFail && vkAllocateMemory(g_dev, &ai, 0, &im.mem) == VK_SUCCESS;
+    // ISAAC360_FAIL_IMAGE_SIZE=WxH[:N[:K]]: the first N (default 1) images of that size find no memory at their first K
+    // allocations (default all: the console boot 53 case, a 512x4096 image at a floor load; 2: the last resort's)
+    static int failW = 0, failH = 0, failLeft = 0, failTries = 0;
+    static bool failParsed = false;
+    if (!failParsed) {
+        failParsed = true;
+        const char* s = getenv("ISAAC360_FAIL_IMAGE_SIZE");
+        failLeft = 1;
+        failTries = 99;
+        if (!s || sscanf(s, "%dx%d:%d:%d", &failW, &failH, &failLeft, &failTries) < 2) failW = failH = failLeft = 0;
+    }
+    int failing = 0;
+    if (failLeft > 0 && w == failW && h == failH) {
+        --failLeft;
+        failing = failTries;
+        recomp_log("gl_vk: ISAAC360_FAIL_IMAGE_SIZE: a %dx%d image finds no memory %d times", w, h, failing);
+    }
+    // one allocation, or none while the test says so
+    struct Try {
+        int& failing;
+        VkMemoryAllocateInfo& ai;
+        Image& im;
+        bool operator()() {
+            if (failing > 0) {
+                --failing;
+                return false;
+            }
+            return vkAllocateMemory(g_dev, &ai, 0, &im.mem) == VK_SUCCESS;
+        }
+    } attempt = {failing, ai, im};
+    bool got = type >= 0 && !forcedFail && attempt();
     if (!got && type >= 0) {
         const Image* outer = g_makingImage;
         g_makingImage = &im;
-        bool freed = reclaim_images();
+        bool freed = reclaim_images(false);
+        if (freed) got = attempt();
+        // the last resort but one: the pack's packed copies (host memory, the same physical memory as the GPU's on
+        // the console) and the images drawn earlier in this frame (all but this draw's): made again at their next draw.
+        // A draw into a room's target without its picture keeps the gap for the room (console boot 53).
+        if (!got) {
+            pack_copies_go();
+            if (reclaim_images(true)) got = attempt();
+            if (got) {
+                static int logged = 0;
+                if (logged++ < 16)
+                    recomp_log("gl_vk: a %dx%d image found memory once this frame's other images gave theirs back", w, h);
+            }
+        }
         g_makingImage = outer;
-        if (freed) got = vkAllocateMemory(g_dev, &ai, 0, &im.mem) == VK_SUCCESS;
         // the last resort: the host's emergency reserve (the next safe point makes room and takes it back)
-        if (!got && g_hostReserveRelease && g_hostReserveRelease())
-            got = vkAllocateMemory(g_dev, &ai, 0, &im.mem) == VK_SUCCESS;
+        if (!got && g_hostReserveRelease && g_hostReserveRelease()) got = attempt();
     }
     if (!got) {
         recomp_log("gl_vk: no memory for a %dx%d image", w, h);
@@ -1999,10 +2045,29 @@ void collect_packed() {
     release_kept_raw(RAW_KEPT);
 }
 
-bool has_pixels(const Texture& t) { return t.raw || !t.lz.empty() || t.solid; }
+bool has_pixels(const Texture& t) { return t.raw || !t.lz.empty() || t.solid || t.fromPack; }
+
+// a texture's packed pixels: its copy, or (given up while memory was short) the pack's, read into tmp
+const std::vector<uint8_t>* packed_pixels(const Texture& t, std::vector<uint8_t>& tmp) {
+    if (!t.lz.empty()) return &t.lz;
+    bool alpha = false;
+    if (!t.fromPack || !hle_image_pack_bytes(t.key, tmp, &alpha)) return 0;
+    if (alpha != t.alpha) {
+        log_once("gl_vk: a pack image's form differs from its texture's (%s)", t.key.c_str());
+        return 0;
+    }
+    return &tmp;
+}
+
+// ISAAC360_PACK_COPIES=0: a pack file's texture keeps no packed copy at all (the re-read path on the PC)
+bool keep_pack_copies() {
+    static const bool keep = !getenv("ISAAC360_PACK_COPIES") || atoi(getenv("ISAAC360_PACK_COPIES")) != 0;
+    return keep;
+}
 
 void drop_packed(Texture& t) {
     t.solid = false;
+    t.fromPack = false;
     t.key.clear();
     release_raw(t);
     g_packedBytes -= t.lz.size();
@@ -2063,7 +2128,8 @@ void pool_trim(uint64_t keep) {
 
 // a texture the game deletes: its image (and packed pixels) wait for the next load of its file
 bool pool_put(Texture& t) {
-    if (t.key.empty() || !t.img.image || t.target || t.lz.empty() || !pool_budget() || t.img.bytes > pool_budget() / 2 ||
+    if (t.key.empty() || !t.img.image || t.target || (t.lz.empty() && !t.fromPack) || !pool_budget() ||
+        t.img.bytes > pool_budget() / 2 ||
         !room_for(0))                               // kept only while the console has room: else it goes
         return false;
     std::map<std::string, Pooled>::iterator it = g_reloadPool.find(t.key);
@@ -2102,6 +2168,7 @@ bool take_named(uint32_t name, Texture& t, uint32_t pixels, uint32_t format, uin
     t.lw = w;
     t.lh = h;
     t.key = next.key;
+    t.fromPack = hle_image_in_pack(t.key);
     if (t.img.image) {
         if (g_inPass && t.img.view == g_passKey.color) end_pass();
         retire_image(t.img);
@@ -2111,7 +2178,7 @@ bool take_named(uint32_t name, Texture& t, uint32_t pixels, uint32_t format, uin
     if (it != g_reloadPool.end() && it->second.lw == w && it->second.lh == h) {
         // ISAAC360_POOL_CHECK=1: the image's packed pixels against this load's (logged when they differ)
         static const bool check = getenv("ISAAC360_POOL_CHECK") != 0;
-        if (check) {
+        if (check && !it->second.lz.empty()) {
             // against this load's packed copy, or (a first load) its pixels in the guest buffer
             static uint64_t checked = 0, differ = 0;
             bool same;
@@ -2155,9 +2222,11 @@ bool take_named(uint32_t name, Texture& t, uint32_t pixels, uint32_t format, uin
         return true;
     }
     t.alpha = next.alpha;
-    t.lz.assign(next.packed->begin(), next.packed->end());
-    t.packed = (uint32_t)t.lz.size();
-    g_packedBytes += t.lz.size();
+    t.packed = (uint32_t)next.packed->size();
+    if (!t.fromPack || keep_pack_copies()) {
+        t.lz.assign(next.packed->begin(), next.packed->end());
+        g_packedBytes += t.lz.size();
+    }
     t.gen = ++g_packGen;
     if (next.filled && !next.alpha && next.bytes >= RAW_KEPT_MIN && next.bytes <= RAW_KEPT && room_for(next.bytes) &&
         pixels < g_mem_size &&
@@ -2224,8 +2293,9 @@ bool materialize(Texture& t) {
         release_raw(t);
         return true;
     }
-    std::vector<uint8_t> px((size_t)t.lw * t.lh * texelBytes);
-    if (!lz_decompress(&t.lz[0], t.lz.size(), &px[0], px.size())) {
+    std::vector<uint8_t> px((size_t)t.lw * t.lh * texelBytes), tmp;
+    const std::vector<uint8_t>* lz = packed_pixels(t, tmp);
+    if (!lz || !lz_decompress(&(*lz)[0], lz->size(), &px[0], px.size())) {
         log_once("lz: a packed texture did not unpack");
         std::fill(px.begin(), px.end(), 0);
     }
@@ -2240,8 +2310,10 @@ void widen_alpha(Texture& t) {
     if (!t.alpha) return;
     t.alpha = false;
     std::vector<uint8_t> a((size_t)t.lw * t.lh, 0);
+    std::vector<uint8_t> tmp;
+    const std::vector<uint8_t>* lz = t.raw ? 0 : packed_pixels(t, tmp);
     if (t.raw && t.raw->size() == a.size()) a = *t.raw;
-    else if (!t.lz.empty() && !lz_decompress(&t.lz[0], t.lz.size(), &a[0], a.size())) log_once("lz: a packed texture did not unpack");
+    else if (lz && !lz_decompress(&(*lz)[0], lz->size(), &a[0], a.size())) log_once("lz: a packed texture did not unpack");
     drop_packed(t);
     if (t.img.image) {
         if (g_inPass && t.img.view == g_passKey.color) end_pass();
@@ -2264,7 +2336,31 @@ void widen_alpha(Texture& t) {
 // frame: the textures the game deleted. Exiting a run to the menu loads the menu inside one long frame right after the
 // run drew its textures, and the run's deleted textures waited for frames that weren't coming; when this took only
 // textures idle for two frames and gave up with none, the menu's load ran the console out of memory (boot 35).
-bool reclaim_images() {
+uint32_t g_drawPin = 1;                             // the draw being made (Texture::pin)
+
+// the packed copies of the pack's files go (their textures read the pack again when an image is made): bytes freed
+uint64_t pack_copies_go() {
+    uint64_t freed = 0;
+    for (std::map<uint32_t, Texture>::iterator it = g_textures.begin(); it != g_textures.end(); ++it) {
+        Texture& t = it->second;
+        if (!t.fromPack || t.lz.empty() || t.raw) continue;
+        freed += t.lz.size();
+        g_packedBytes -= t.lz.size();
+        std::vector<uint8_t>().swap(t.lz);
+    }
+    if (freed) {
+        static int logged = 0;
+        if (logged++ < 24)
+            recomp_log("memory: %u MB of the pack's packed copies given up at frame %u (read from the pack again when "
+                       "needed)", (unsigned)(freed >> 20), gl_frame_count());
+    }
+    return freed;
+}
+
+// all (the last resort, an image still without memory): the images drawn this frame too, but for the draw being made
+// (Texture::pin) and the image being made; their next draw makes them again (console boot 53: a 512x4096 image found
+// no memory at a floor load, and the start room's floor was drawn with a white rectangle for its controls picture)
+bool reclaim_images(bool all) {
     MainStep step("gl_vk: images given back (memory short)");
     guest_heap_give_back();                              // the guest heap's free runs go back first while memory is short
     release_kept_raw(0);
@@ -2275,8 +2371,8 @@ bool reclaim_images() {
             pending += g_frames[i].garbage[k].image.bytes + g_frames[i].garbage[k].buffer.bytes;
     for (std::map<uint32_t, Texture>::iterator it = g_textures.begin(); it != g_textures.end(); ++it) {
         Texture& t = it->second;
-        if (!t.img.image || !has_pixels(t) || t.target || t.drawFrame >= gl_frame_count() || &t.img == g_makingImage)
-            continue;
+        if (!t.img.image || !has_pixels(t) || t.target || &t.img == g_makingImage) continue;
+        if (all ? t.pin == g_drawPin : t.drawFrame >= gl_frame_count()) continue;
         if (g_inPass && t.img.view == g_passKey.color) end_pass();
         freed += t.img.bytes;
         retire_image(t.img);
@@ -2355,7 +2451,8 @@ void check_free_memory(size_t coming, bool frameEnd) {
         pool_trim(0);
         hle_image_trim_low();
         vf_trim(1);
-        bool images = reclaim_images();
+        pack_copies_go();
+        bool images = reclaim_images(false);
         busy = false;
         g_reliefLeft = g_hostFreeMemory();
         g_reliefFrame = gl_frame_count() ? gl_frame_count() : 1;
@@ -2383,6 +2480,7 @@ void evict_textures() {
         check_free_memory(0, true);
     if (g_hostFreeMemory && gl_frame_count() % 30 == 0 && g_hostFreeMemory() < (32u << 20)) {
         release_kept_raw(0);
+        pack_copies_go();
         if (g_poolBytes) log_once("free memory short: the reload pool's images go");
         pool_trim(0);
         std::vector<std::pair<uint32_t, uint32_t> > idle;     // (last drawn frame, name)
@@ -2774,10 +2872,12 @@ void draw(uint32_t mode, int count, uint32_t indexType, uint32_t indices, int fi
     // checked first, before any of them has one (a relief then can't take an image this draw has just made)
     if (g_lazyTextures) {
         size_t making = 0;
+        ++g_drawPin;                                    // this draw's textures: the last resort's eviction spares them
         for (size_t u = 0; u < p.uniforms.size(); ++u) {
             if (p.uniforms[u].bytes >= 0) continue;
             uint32_t unit = (uint32_t)p.samplerUnit[p.uniforms[u].offset];
             std::map<uint32_t, Texture>::iterator it = g_textures.find(unit < MAX_UNITS ? g_units[unit] : 0);
+            if (it != g_textures.end()) it->second.pin = g_drawPin;
             if (it != g_textures.end() && !it->second.img.image && has_pixels(it->second))
                 making += (size_t)it->second.lw * it->second.lh * (it->second.alpha ? 1 : 4);
         }
@@ -4404,6 +4504,14 @@ void effects_frame() {
             }
             e.last = now;
             ++e.frames;
+            // each effect's 20th frame (once a session for each program): a GPU trace, its draws' times
+            // (console boot 53: a pill's bloom 24.4 ms of GPU a frame, with no breakdown in the log)
+            static uint64_t traced = 0;
+            if (e.frames == 20 && e.first > 3 && !(traced >> i & 1)) {
+                traced |= 1ull << i;
+                gl_vk_gpu_trace_next();
+                recomp_log("effect %s: the next GPU trace is its 20th frame", GLVK_PROGRAMS[i].label);
+            }
             static uint32_t shotsTaken = 0;                 // at most 16 a session (each a few MB on the drive)
             if (shotAt && e.frames == shotAt && e.first > 3 && shotsTaken < 16) {
                 ++shotsTaken;
