@@ -1,20 +1,25 @@
 -- isaac360 stress test (tools/stage_console.py --stress-test): a new run on HARD plays itself for ~15 minutes, so the
--- console can be left alone with it, its step on the screen and in the log ("isaac360 stress test: ..."):
---   1. the Basement's room 420 with ten Gapers, again and again, under pills (Bad Trip first), cards and active items
---      with screen effects; an Exit to the menu and Continue in the middle of the effects (no Wavy Cap: its
---      distortion stayed on through every floor after it and was in all the later rooms' numbers, console boot 44);
+-- console can be left alone with it, its step on the screen and in the log ("isaac360 stress test: ..."). The run is
+-- restarted on one seed, GXX8 62M6 (console boot 46's: its Downpour and Dross rooms and the Hush fight were the slow
+-- ones), so every run of the test meets the same floors, rooms and bosses and their numbers compare run to run:
+--   1. the known slow rooms: Downpour's 661 and Dross's 813 (water: every sprite drawn twice for the reflections, and
+--      ~100 ambient effects), their bosses (Wormwood, Beelzeblub), Hush's fight in the Blue Womb; then the Necronomicon
+--      killing twenty Gapers at once and Mama Mega! (gibs, explosions);
 --   2. every floor and alternate floor from the Basement to the Void: each floor's largest room for 8 s, then its boss
 --      room for 10 s, with an Exit and Continue in every third boss fight;
 --   3. three Exits and Continues in a row;
 --   4. Womb II: Mom's Heart's room, the heart killed after a few seconds; then the player walks into the big chest it
 --      leaves, for the ending's video, the credits and the way back to the menu (no damage until the run ends).
+-- Each room it visits is saved as a picture a few seconds in (shot_<floor>_<room>.bmp beside the XEX, written on a
+-- thread of its own), and the ending's video 3 s in (shot_video.bmp), to compare the console's picture run to run.
 -- The Exits go through the pad: the script prints the presses ("isaac360 pad: ...", shims_input.cpp: pause, down to
 -- Exit Game, A, then A on the main menu's Continue), since the game's Lua runs only in a run. The game's own log and the
 -- runtime's memory lines show what each step cost. The player takes no damage until the end. Other difficulties are
 -- left alone. Appended to an overlay copy of the game's resources/scripts/main.lua in save/overlay.
 local isaac360Stress = RegisterMod("isaac360 stress test", 1)
 local stress = {updates = -1, step = 0, label = "", waiting = false, waitedFrom = 0, exits = 0, killing = 0,
-                killed = false}
+                killed = false, seedTries = 0, needSeed = false}
+local SEED = "GXX8 62M6"
 
 local function say(s)
     stress.label = s
@@ -23,14 +28,20 @@ end
 
 local function player() return Isaac.GetPlayer(0) end
 local function command(c) return function() Isaac.ExecuteCommand(c) end end
+local function shot(name) return function() Isaac.DebugString("shot: " .. name) end end
+local function place(s) return (s or ""):lower():gsub("[^%w]+", "_") end
 local function start_room() Game():ChangeRoom(Game():GetLevel():GetStartingRoomIndex()) end
 
--- the Basement's room 420 has no enemies of its own: ten Gapers across its middle
+-- the Basement's room 420 has no enemies of its own: twenty Gapers in two rows across its middle
 local function gapers()
     local room = Game():GetRoom()
     local centre = room:GetGridIndex(room:GetCenterPos())
+    local width = room:GetGridWidth()
     for i = 1, 10 do
-        Isaac.Spawn(EntityType.ENTITY_GAPER, 0, 0, room:GetGridPosition(centre + (i - 5) * 2), Vector(0, 0), nil)
+        for row = -1, 1, 2 do
+            Isaac.Spawn(EntityType.ENTITY_GAPER, 0, 0, room:GetGridPosition(centre + (i - 5) * 2 + row * width),
+                        Vector(0, 0), nil)
+        end
     end
 end
 
@@ -83,46 +94,46 @@ local function step(dt, label, action)
     steps[#steps + 1] = {at, label, action}
 end
 
--- 1. effects in a busy room
-local effects = {
-    {"Bad Trip", pill(PillEffect.PILLEFFECT_BAD_TRIP)},
-    {"Retro Vision", pill(PillEffect.PILLEFFECT_RETRO_VISION)},
-    {"Bad Gas", pill(PillEffect.PILLEFFECT_BAD_GAS)},
-    {"Explosive Diarrhea", pill(PillEffect.PILLEFFECT_EXPLOSIVE_DIARRHEA)},
-    {"Lemon Party", pill(PillEffect.PILLEFFECT_LEMON_PARTY)},
-    {"Feels Like I'm Walking on Sunshine", pill(PillEffect.PILLEFFECT_SUNSHINE)},
-    {"One Makes You Larger", pill(PillEffect.PILLEFFECT_LARGER)},
-    {"Pretty Fly", pill(PillEffect.PILLEFFECT_PRETTY_FLY)},
-    {"Infested!", pill(PillEffect.PILLEFFECT_INFESTED_EXCLAMATION)},
-    {"Experimental Treatment", pill(PillEffect.PILLEFFECT_EXPERIMENTAL)},
-    {"exit", exit_and_continue},
-    {"the Death card", card(Card.CARD_DEATH)},
-    {"the Tower card", card(Card.CARD_TOWER)},
-    {"the Sun card", card(Card.CARD_SUN)},
-    {"the Chariot card", card(Card.CARD_CHARIOT)},
-    {"the Necronomicon", item(CollectibleType.COLLECTIBLE_NECRONOMICON)},
-    {"Shoop da Whoop!", item(CollectibleType.COLLECTIBLE_SHOOP_DA_WHOOP)},
-    {"Mega Blast", item(CollectibleType.COLLECTIBLE_MEGA_BLAST)},
-    {"the Anarchist Cookbook", item(CollectibleType.COLLECTIBLE_ANARCHIST_COOKBOOK)},
-    {"the Book of Revelations", item(CollectibleType.COLLECTIBLE_BOOK_OF_REVELATIONS)},
-    {"Monstro's Tooth", item(CollectibleType.COLLECTIBLE_MONSTROS_TOOTH)},
-    {"Mama Mega!", item(CollectibleType.COLLECTIBLE_MAMA_MEGA)},
-}
-step(30, nil, command("goto d.420"))
-step(20, "the Basement's room 420 with ten Gapers", gapers)
-for i, e in ipairs(effects) do
-    if e[1] == "exit" then
-        step(120, nil, e[2])
-    else
-        if i % 4 == 0 then                          -- the Gapers again, in the room afresh
-            step(60, nil, start_room)
-            step(30, nil, command("goto d.420"))
-            step(20, nil, gapers)
-        end
-        step(150, e[1] .. " with ten Gapers (5 s)", e[2])
-    end
+-- 1. the known slow rooms (by room number in their floor, the same whatever the layout) and the slow effects
+local function slow_room(stage, name, room, seconds)
+    step(30, nil, function()
+        stress.floor = name
+        Isaac.ExecuteCommand("stage " .. stage)
+    end)
+    step(60, name .. ": room " .. room .. " (" .. seconds .. " s)", command("goto d." .. room))
+    step(120, nil, shot(place(name) .. "_" .. room))
+    step(seconds * 30 - 120, nil, nil)
 end
-step(300, nil, start_room)
+local function slow_boss(name, seconds)
+    step(30, nil, function()
+        stress.floor = name
+        boss_room()
+    end)
+    step(90, nil, shot(place(name) .. "_boss"))
+    step(seconds * 30 - 90, nil, nil)
+end
+slow_room("1c", "Downpour", 661, 15)
+slow_boss("Downpour", 10)
+slow_room("1d", "Dross", 813, 15)
+slow_boss("Dross", 10)
+step(30, nil, function()
+    stress.floor = "Blue Womb"
+    Isaac.ExecuteCommand("stage 9")
+end)
+step(60, nil, function()
+    boss_room()
+    say("Blue Womb: Hush's fight (25 s)")
+end)
+step(300, nil, shot("blue_womb_hush"))
+step(450, nil, nil)
+step(30, nil, command("stage 1"))
+step(60, nil, command("goto d.420"))
+step(20, "the Basement's room 420 with twenty Gapers", gapers)
+step(60, "the Necronomicon kills them all at once (5 s)", item(CollectibleType.COLLECTIBLE_NECRONOMICON))
+step(10, nil, shot("necronomicon"))
+step(140, nil, gapers)
+step(60, "Mama Mega! (5 s)", item(CollectibleType.COLLECTIBLE_MAMA_MEGA))
+step(150, nil, start_room)
 
 -- 2. every floor: its largest room, then its boss room; an Exit and Continue in every third boss fight
 local floors = {
@@ -139,10 +150,12 @@ for k, f in ipairs(floors) do
         Isaac.ExecuteCommand("stage " .. f[1])
     end)
     step(60, nil, largest_room)
-    step(240, nil, start_room)
+    step(120, nil, function() Isaac.DebugString("shot: " .. place(f[2]) .. "_largest") end)
+    step(120, nil, start_room)
     step(30, nil, boss_room)
-    if k % 3 == 0 then step(150, nil, exit_and_continue) end
-    step(300, nil, start_room)
+    step(90, nil, function() Isaac.DebugString("shot: " .. place(f[2]) .. "_boss") end)
+    if k % 3 == 0 then step(60, nil, exit_and_continue) end
+    step(k % 3 == 0 and 300 or 210, nil, start_room)   -- 10 s in the boss room, the picture at 3 s
 end
 
 -- 3. three Exits and Continues in a row
@@ -163,7 +176,11 @@ local function heart_room()
 end
 step(150, "Womb II, for Mom's Heart and the ending", command("stage 8"))
 step(90, nil, heart_room)
-step(120, nil, function() stress.killing = 240 end)
+step(60, nil, shot("moms_heart"))
+step(60, nil, function()
+    stress.killing = 240
+    Isaac.DebugString("shot: video")                -- the ending's video, 3 s after it starts
+end)
 
 isaac360Stress:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, function(_, continued)
     if continued then
@@ -179,11 +196,21 @@ isaac360Stress:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, function(_, contin
         return
     end
     if Game().Difficulty ~= Difficulty.DIFFICULTY_HARD then return end
+    if Game():GetSeeds():GetStartSeedString() ~= SEED and stress.seedTries < 3 then
+        stress.seedTries = stress.seedTries + 1
+        stress.needSeed = true                      -- the debug console's seed command, at the next update
+        return
+    end
     stress.updates, stress.step = 0, 1
     say("starting (about 15 minutes; the controller can be put down)")
 end)
 
 isaac360Stress:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
+    if stress.needSeed then                         -- the new run again on the test's seed (not inside GAME_STARTED)
+        stress.needSeed = false
+        Isaac.ExecuteCommand("seed " .. SEED)
+        return
+    end
     if stress.updates < 0 then return end
     if stress.waiting then                          -- until the Continue (updates stop in the pause and the menu)
         stress.waitedFrom = stress.waitedFrom + 1

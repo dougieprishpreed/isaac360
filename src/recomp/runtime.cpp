@@ -2065,7 +2065,10 @@ void x86_cpuid(X86* c) {
         c->r[0] = 0x00000f29;
         c->r[3] = 0;
         c->r[1] = 0;             // no SSE3/SSSE3/SSE4/AVX/OSXSAVE
-        c->r[2] = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 23) | (1u << 25) | (1u << 26);
+        // no MMX either (bit 23): the translator has no MMX registers, and libtheora's accelerated decoder (0xAE31xx)
+        // installs MMX routines (0xAE4530-0xAE53B0, ~1,200 untranslated instructions) when the flag is set; its C ones
+        // are translated (the videos decode on the host, hle_theora.cpp, so neither should run)
+        c->r[2] = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 25) | (1u << 26);
     } else {
         c->r[0] = c->r[1] = c->r[2] = c->r[3] = 0;
     }

@@ -47,6 +47,13 @@ Copy your game folder (the one with `isaac-ng.exe`, `Lua5.3.3r.dll` and `resourc
    tools\.venv\Scripts\python tools\recomp\analyze.py; tools\.venv\Scripts\python tools\recomp\translate.py
    ```
 
+   Optionally check the analysis for code it may have missed (switch tables with entries left out, untranslated
+   paths); its first section should report 0 tables:
+
+   ```powershell
+   tools\.venv\Scripts\python tools\recomp\audit_paths.py
+   ```
+
    Then its Lua library:
 
    ```powershell

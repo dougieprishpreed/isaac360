@@ -176,6 +176,7 @@ void warm_log_line(const char* s);       // shims_warm.cpp: each line the game f
 void warm_frame_end();                   // and after each frame's picture is shown
 void gl_game_exiting();                  // the game's exit(): the last room's line (shims_crt.cpp)
 void gl_audit_mark(const char* what);    // an audit script's mark: the frames since the last get a line (shims_gl.cpp)
+void gl_video_created();                 // the game logged a video's creation ("shot: video" armed: a shot 3 s in)
 void gl_shot_named(const char* name);    // a test script's "shot: <name>": the next frame to shot_<name>.bmp (shims_gl.cpp)
 void shims_pad_macro(const char* steps); // a test script's pad presses (Lua "isaac360 pad: ...", shims_input.cpp)
 int recomp_guest_returns(X86* c, uint32_t* out, int n);    // the innermost guest return addresses on c's stack

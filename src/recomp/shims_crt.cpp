@@ -296,6 +296,7 @@ uint32_t vsprintf_common(X86* c, uint32_t buf, uint32_t count, uint32_t fmt, uin
     // an audit script's marks (Lua "audit: <what>"): the frames since the last one get their line (shims_gl.cpp)
     size_t mark = s.find("Lua Debug: audit: ");
     if (mark != std::string::npos) gl_audit_mark(s.c_str() + mark + 18);
+    if (s.find("Creating video from data source") != std::string::npos) gl_video_created();
     size_t shotAt = s.find("Lua Debug: shot: ");
     if (shotAt != std::string::npos) gl_shot_named(s.c_str() + shotAt + 17);
     size_t probe = s.find("Lua Debug: looks: probe ");

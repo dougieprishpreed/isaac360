@@ -174,6 +174,19 @@ def main():
             a += 4
         return targets
 
+    info_factory = ix.InstructionInfoFactory()
+    WRITES = (ix.OpAccess.WRITE, ix.OpAccess.READ_WRITE, ix.OpAccess.COND_WRITE, ix.OpAccess.READ_COND_WRITE)
+
+    def location(ins, k):
+        """an operand's place: a general register (its 32-bit whole) or a memory operand as written"""
+        kind = ins.op_kind(k)
+        if kind == ix.OpKind.REGISTER:
+            r = ins.op_register(k)
+            return ('r', ix.RegisterExt.full_register32(r)) if ix.RegisterExt.is_gpr(r) else None
+        if kind == ix.OpKind.MEMORY:
+            return ('m', ins.memory_base, ins.memory_index, ins.memory_index_scale, ins.memory_displacement & 0xffffffff)
+        return None
+
     def explore(start):
         f = funcs[start]
         work = [start]
@@ -183,7 +196,34 @@ def main():
             if va in seen:
                 continue
             seen.add(va)
-            last_cmp = None                                   # bound of a switch: cmp reg, imm before ja
+            # A switch's bound: the immediate of the cmp whose flags an unsigned bounds branch (ja/jae/jb/jbe) tests,
+            # nothing setting flags between them, and only when that cmp tested the value the table jump indexes with:
+            # each register and stack slot holds a value number, 32-bit movs copy it, any other write makes a new
+            # one, a call forgets them all. The last "cmp x, imm" of the walk was taken before: an unrelated "cmp x, 0"
+            # cut the table at 0x45E3DB (index 1 or 3, from setbe) to one entry and console boot 47 stopped at its
+            # case 1; 0x45F3E1 (and eax,3) had 2 of 4 entries, 0x626717 (and eax,7) 1 of 8, 0x52C6A8 (cmp [esi+30h],0
+            # before jbe, the index edi from elsewhere) 1 of 4. An index masked by "and idx, imm" is bounded by imm.
+            values = {}                                       # place -> value number
+            masks = {}                                        # value number -> its and-mask
+            counter = [0]
+
+            def value(place):
+                if place not in values:
+                    counter[0] += 1
+                    values[place] = counter[0]
+                return values[place]
+
+            def fresh(place):
+                counter[0] += 1
+                values[place] = counter[0]
+                if place[0] == 'r':                           # memory addressed through it is another place now
+                    for k in [k for k in values if k[0] == 'm' and place[1] in (k[1], k[2])]:
+                        del values[k]
+                return counter[0]
+
+            last_bound = None                                 # (value number, immediate) a bounds branch confirmed
+            flags_cmp = None                                  # the (value number, immediate) the flags hold now
+            movzx_index = None                                # a byte table's index value (two-level switch)
             prev = None
             while True:
                 if not img.in_text(va) or va in table_bytes:
@@ -199,7 +239,37 @@ def main():
                     f['bad'].append(va)
                     break
                 if ins.mnemonic == ix.Mnemonic.CMP and ins.op1_kind in (ix.OpKind.IMMEDIATE8TO32, ix.OpKind.IMMEDIATE32, ix.OpKind.IMMEDIATE8):
-                    last_cmp = ins.immediate32 & 0xffffffff
+                    place = location(ins, 0)
+                    flags_cmp = (value(place), ins.immediate32 & 0xffffffff) if place else None
+                elif ins.rflags_modified:
+                    flags_cmp = None
+                if ins.mnemonic in (ix.Mnemonic.JA, ix.Mnemonic.JAE, ix.Mnemonic.JB, ix.Mnemonic.JBE) and flags_cmp is not None:
+                    last_bound = flags_cmp
+                # the values the instruction leaves
+                if ins.mnemonic == ix.Mnemonic.MOVZX and ins.op1_kind == ix.OpKind.MEMORY:
+                    # the byte table's index: movzx r, byte [idx + bytes] has idx as its base register
+                    reg = ins.memory_index if ins.memory_index != ix.Register.NONE else ins.memory_base
+                    movzx_index = value(('r', ix.RegisterExt.full_register32(reg))) if reg != ix.Register.NONE else None
+                if ins.flow_control in (ix.FlowControl.CALL, ix.FlowControl.INDIRECT_CALL):
+                    values.clear()
+                elif ins.mnemonic == ix.Mnemonic.MOV and ins.op_count == 2 and location(ins, 0) and location(ins, 1) and \
+                        (ins.op0_kind != ix.OpKind.REGISTER or ix.RegisterExt.is_gpr32(ins.op0_register)) and \
+                        (ins.op1_kind != ix.OpKind.REGISTER or ix.RegisterExt.is_gpr32(ins.op1_register)):
+                    v = value(location(ins, 1))
+                    dst = location(ins, 0)
+                    fresh(dst)
+                    values[dst] = v
+                else:
+                    info = info_factory.info(ins)
+                    for used in info.used_registers():
+                        if used.access in WRITES and ix.RegisterExt.is_gpr(used.register):
+                            fresh(('r', ix.RegisterExt.full_register32(used.register)))
+                    for used in info.used_memory():
+                        if used.access in WRITES:
+                            values.pop(('m', used.base, used.index, used.scale, used.displacement & 0xffffffff), None)
+                    if ins.mnemonic == ix.Mnemonic.AND and ins.op0_kind == ix.OpKind.REGISTER and \
+                            ins.op1_kind in (ix.OpKind.IMMEDIATE8TO32, ix.OpKind.IMMEDIATE32, ix.OpKind.IMMEDIATE8):
+                        masks[value(location(ins, 0))] = ins.immediate32 & 0xffffffff
                 p_ins, prev = prev, ins
                 insns[va] = ins.len
                 owner.setdefault(va, start)
@@ -255,7 +325,16 @@ def main():
                             break
                     if ins.op0_kind == ix.OpKind.MEMORY and ins.memory_index != ix.Register.NONE and ins.memory_index_scale == 4:
                         tbl = ins.memory_displacement & 0xffffffff
-                        limit = last_cmp + 1 if last_cmp is not None and last_cmp < 4096 else None
+                        index = value(('r', ix.RegisterExt.full_register32(ins.memory_index)))
+                        limit = None
+                        if last_bound is not None and last_bound[0] == index and last_bound[1] < 4096:
+                            limit = last_bound[1] + 1
+                        elif index in masks and masks[index] < 4096:
+                            limit = masks[index] + 1
+                        two_level = p_ins is not None and p_ins.mnemonic == ix.Mnemonic.MOVZX and \
+                            p_ins.op1_kind == ix.OpKind.MEMORY and p_ins.memory_size == ix.MemorySize.UINT8
+                        if two_level and last_bound is not None and last_bound[0] == movzx_index and last_bound[1] < 4096:
+                            limit = last_bound[1] + 1             # the byte table's bound (read below)
                         # two-level switch: movzx idx, byte [idx + bytes]; jmp [idx*4 + table]
                         if p_ins is not None and p_ins.mnemonic == ix.Mnemonic.MOVZX and p_ins.op1_kind == ix.OpKind.MEMORY                                 and p_ins.memory_size == ix.MemorySize.UINT8 and limit:
                             bt = p_ins.memory_displacement & 0xffffffff

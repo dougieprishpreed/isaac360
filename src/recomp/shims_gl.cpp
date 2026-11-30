@@ -252,12 +252,55 @@ static void write_bmp(const std::string& path, const std::vector<uint8_t>& px, i
 }
 
 // a test script's "shot: <name>" (Lua, shims_crt.cpp): the next frame shown to <out>/shot_<name>.bmp, so two runs of one
-// script are compared at the same moment of the game whatever their frame numbers
+// script are compared at the same moment of the game whatever their frame numbers. The file is written on an "io"
+// thread (a 2 MB BMP held the console's frame 0.5-2.9 s when written in place, boot 44's effect shots), one at a time:
+// a shot asked for while one is still being written is skipped (logged)
 static std::string g_namedShot;
+// "shot: video" arms a shot for the next video, 3 s after the game logs that it creates it (a script's Lua does not run
+// during a cutscene): gl_video_created (shims_crt.cpp) starts the count
+static bool g_videoShotArmed = false;
+static uint32_t g_videoShotFrames = 0;
+void gl_video_created() {
+    if (!g_videoShotArmed) return;
+    g_videoShotArmed = false;
+    g_videoShotFrames = 180;
+}
+struct ShotWrite {
+    std::string path;
+    std::vector<uint8_t> px;
+    int w, h;
+};
+static std::atomic<bool> g_shotWriting(false);
+static void shot_writer(void* arg) {
+    ShotWrite* s = (ShotWrite*)arg;
+    write_bmp(s->path, s->px, s->w, s->h);
+    delete s;
+    g_shotWriting.store(false);
+}
+static void write_bmp_later(const std::string& path, std::vector<uint8_t>& px, int w, int h) {
+    if (g_shotWriting.exchange(true)) {
+        recomp_log("screenshot %s skipped: the last one is still being written", path.c_str());
+        return;
+    }
+    ShotWrite* s = new ShotWrite;
+    s->path = path;
+    s->px.swap(px);
+    s->w = w;
+    s->h = h;
+    if (!host_thread_start(shot_writer, s, 64u << 10, "io")) {
+        write_bmp(s->path, s->px, s->w, s->h);
+        delete s;
+        g_shotWriting.store(false);
+    }
+}
 void gl_shot_named(const char* name) {
     g_namedShot.clear();
     for (const char* p = name; *p && *p != '\n' && *p != '\r' && g_namedShot.size() < 40; ++p)
         g_namedShot += isalnum((unsigned char)*p) ? *p : '_';
+    if (g_namedShot == "video") {
+        g_videoShotArmed = true;
+        g_namedShot.clear();
+    }
 }
 
 // ISAAC360_SHOTS="frame,frame,..." on the Vulkan path: the default framebuffer to <out>/shot_N.bmp, and with
@@ -283,8 +326,9 @@ void gl_vk_shot(uint32_t frame) {
             write_bmp(recomp_out_dir() + name, px, w, h);
         }
     }
+    if (g_videoShotFrames && --g_videoShotFrames == 0) g_namedShot = "video";
     if (!g_namedShot.empty()) {
-        if (gl_vk_read_frame(px, w, h)) write_bmp(recomp_out_dir() + "/shot_" + g_namedShot + ".bmp", px, w, h);
+        if (gl_vk_read_frame(px, w, h)) write_bmp_later(recomp_out_dir() + "/shot_" + g_namedShot + ".bmp", px, w, h);
         g_namedShot.clear();
     }
     if (!shots.count(frame)) return;
