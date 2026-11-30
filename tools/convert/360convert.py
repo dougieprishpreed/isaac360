@@ -7,6 +7,9 @@ Run it from the folder that holds (or will hold) the isaac360 folder. It asks fo
                          effect's samples move to resources/packed/sfx.pcm and are read when it plays (the console has
                          512 MB for everything), and the Womb's L room floor PNG is widened to 8 bits
                          (tools/recomp/console_sfx.py)
+  game/images.i360pak    the prepared image pack: every RGBA PNG of those archives decoded as the game decodes it
+                         and packed as the console's runtime packs a texture, so each image's first load reads it
+                         ready to use (tools/convert/image_pack.py; made again when an archive is newer)
   dlls/                  Lua5.3.3r.dll (from the game) and msvcp140.dll (from Windows), rebased to the addresses the
                          translation uses (tools/recomp/rebase.py); an msvcp140.dll already there is used as it is
                          (the one the XEX was translated from, build/recomp/dlls, can be put there first, and the
@@ -19,7 +22,8 @@ Add your default.xex (README.md, "Building") and copy the folder to the console'
 
     360convert.exe [path to isaac-ng.exe or the game folder] [--no-pause]
 
-The exe is built by tools/convert/build_360convert.cmd (PyInstaller, Python's standard library only).
+The exe is built by tools/convert/build_360convert.cmd (PyInstaller, Python's standard library only, and imgpack.dll:
+tools/convert/imgpack.cpp).
 """
 import ctypes
 import os
@@ -32,6 +36,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'recomp'))
 sys.path.insert(0, os.path.join(HERE, '..'))
 import console_sfx  # noqa: E402
+import image_pack  # noqa: E402
 import stage_console  # noqa: E402
 
 LUA_BASE = 0x00D40000                               # README.md, "Building" step 1
@@ -163,6 +168,13 @@ def convert(game, out):
     copy_game(game, out)
     print('Converting the sound archives (a few minutes)...')
     console_sfx.convert(game, os.path.join(out, 'game', 'resources', 'packed'))
+    packed = os.path.join(out, 'game', 'resources', 'packed')
+    pack = os.path.join(out, 'game', 'images.i360pak')
+    if image_pack.up_to_date(packed, pack):
+        print('The image pack is up to date.')
+    else:
+        print('Preparing the image pack (a minute or two)...')
+        image_pack.build(packed, pack)
     print('Preparing the runtime libraries...')
     prepare_dll(os.path.join(game, 'Lua5.3.3r.dll'), os.path.join(out, 'dlls', 'lua5.3.3r.dll'), LUA_BASE)
     msvcp_out = os.path.join(out, 'dlls', 'msvcp140.dll')

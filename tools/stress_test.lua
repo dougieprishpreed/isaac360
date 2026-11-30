@@ -3,8 +3,11 @@
 -- restarted on one seed, GXX8 62M6 (console boot 46's: its Downpour and Dross rooms and the Hush fight were the slow
 -- ones), so every run of the test meets the same floors, rooms and bosses and their numbers compare run to run:
 --   1. the known slow rooms: Downpour's 661 and Dross's 813 (water: every sprite drawn twice for the reflections, and
---      ~100 ambient effects), their bosses (Wormwood, Beelzeblub), Hush's fight in the Blue Womb; then the Necronomicon
---      killing twenty Gapers at once and Mama Mega! (gibs, explosions);
+--      ~100 ambient effects), their bosses (Wormwood, Beelzeblub) fought and killed (the death's gibs), Hush's fight in
+--      the Blue Womb; then busy rooms as a run meets them: camo champions (drawn camouflaged), fireplaces and an effect
+--      (Retro Vision's pixelation, the Death card's smoke, the Tower card's explosions, a pill) in Downpour's 661,
+--      Dross's 813, the Flooded Caves' and the Burning Basement's largest rooms; then the Necronomicon killing twenty
+--      Gapers at once and Mama Mega! (gibs, explosions);
 --   2. every floor and alternate floor from the Basement to the Void: each floor's largest room for 8 s, then its boss
 --      room for 10 s, with an Exit and Continue in every third boss fight;
 --   3. three Exits and Continues in a row;
@@ -42,6 +45,40 @@ local function gapers()
             Isaac.Spawn(EntityType.ENTITY_GAPER, 0, 0, room:GetGridPosition(centre + (i - 5) * 2 + row * width),
                         Vector(0, 0), nil)
         end
+    end
+end
+
+-- enemies a floor has, camo champions among them, and fireplaces, in a ring around the room's centre; the player in
+-- the middle and the doors shut, as in a fight (a goto room has none, and its open doors let the crowd push the
+-- player out: the first PC run left the Burning Basement's room 4 s in)
+local function busy(kind, count, camo, fires)
+    return function()
+        local room = Game():GetRoom()
+        local c = room:GetCenterPos()
+        player().Position = c
+        for slot = 0, 7 do
+            local door = room:GetDoor(slot)
+            if door then door:Close(true) end
+        end
+        for i = 1, count do
+            local a = i * 2 * math.pi / count
+            local e = Isaac.Spawn(kind, 0, 0, room:FindFreePickupSpawnPosition(c + Vector(math.cos(a) * 160,
+                                  math.sin(a) * 100), 0, true), Vector(0, 0), nil)
+            local npc = e and e:ToNPC()
+            if npc and i <= camo then npc:MakeChampion(npc.InitSeed, ChampionColor.CAMO, true) end
+        end
+        for i = 1, fires do
+            local a = (i + 0.5) * 2 * math.pi / fires
+            Isaac.Spawn(EntityType.ENTITY_FIREPLACE, i % 2 == 0 and 2 or 0, 0, room:FindFreePickupSpawnPosition(
+                        c + Vector(math.cos(a) * 220, math.sin(a) * 130), 0, true), Vector(0, 0), nil)
+        end
+    end
+end
+
+-- every enemy in the room killed (a boss's death: its gibs)
+local function kill_all()
+    for _, e in ipairs(Isaac.GetRoomEntities()) do
+        if e:IsActiveEnemy(false) and e:IsVulnerableEnemy() then e:Kill() end
     end
 end
 
@@ -110,7 +147,8 @@ local function slow_boss(name, seconds)
         boss_room()
     end)
     step(90, nil, shot(place(name) .. "_boss"))
-    step(seconds * 30 - 90, nil, nil)
+    step(seconds * 30 - 90, name .. ": the boss killed (its gibs, 5 s)", kill_all)
+    step(150, nil, nil)
 end
 slow_room("1c", "Downpour", 661, 15)
 slow_boss("Downpour", 10)
@@ -126,6 +164,26 @@ step(60, nil, function()
 end)
 step(300, nil, shot("blue_womb_hush"))
 step(450, nil, nil)
+-- busy rooms: a floor's own enemies, a few of them camo champions, fireplaces, and an effect, 12 s each
+local function busy_room(stage, name, room, label, kind, camo, fires, effect, shotName)
+    step(30, nil, function()
+        stress.floor = name
+        Isaac.ExecuteCommand("stage " .. stage)
+    end)
+    step(60, nil, room and command("goto d." .. room) or largest_room)
+    step(30, name .. ": " .. label .. " (12 s)", busy(kind, 10, camo, fires))
+    step(30, nil, effect)
+    step(90, nil, shot(shotName))
+    step(240, nil, nil)
+end
+busy_room("1c", "Downpour", 661, "camo champions, fireplaces, Retro Vision", EntityType.ENTITY_CLOTTY, 6, 4,
+          pill(PillEffect.PILLEFFECT_RETRO_VISION), "busy_downpour_661")
+busy_room("1d", "Dross", 813, "camo champions, fireplaces, the Death card", EntityType.ENTITY_GAPER, 6, 4,
+          card(Card.CARD_DEATH), "busy_dross_813")
+busy_room("3b", "Flooded Caves", nil, "camo champions, the Tower card", EntityType.ENTITY_HOST, 5, 2,
+          card(Card.CARD_TOWER), "busy_flooded_caves")
+busy_room("1b", "Burning Basement", nil, "champions, fireplaces, a pill", EntityType.ENTITY_GAPER, 4, 6,
+          pill(PillEffect.PILLEFFECT_IM_EXCITED), "busy_burning_basement")
 step(30, nil, command("stage 1"))
 step(60, nil, command("goto d.420"))
 step(20, "the Basement's room 420 with twenty Gapers", gapers)

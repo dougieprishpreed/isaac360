@@ -83,7 +83,7 @@ Copy your game folder (the one with `isaac-ng.exe`, `Lua5.3.3r.dll` and `resourc
 The console reads your game files from the USB drive, in a folder made by `360convert.exe` (from the releases, or built with `cmd /c tools\convert\build_360convert.cmd`):
 
 1. Put `360convert.exe` in a folder and run it from there. It asks for `isaac-ng.exe` in your Steam game folder.
-2. It makes an `isaac360` folder beside itself, or uses the one already there. It copies the game files the console needs and converts the four archives that hold sound effects for the console's memory. It also prepares the two runtime libraries (`Lua5.3.3r.dll` from the game and `msvcp140.dll` from Windows). This takes a few minutes.
+2. It makes an `isaac360` folder beside itself, or uses the one already there. It copies the game files the console needs and converts the four archives that hold sound effects for the console's memory. It decodes every game image once into `game\images.i360pak`, so images load ready to use on the console. It also prepares the two runtime libraries (`Lua5.3.3r.dll` from the game and `msvcp140.dll` from Windows). This takes a few minutes.
 3. Copy your `default.xex` (and its `licenses` folder) into `isaac360`.
 4. Copy the `isaac360` folder to your Xbox 360's drive, for example as `E:\Apps\isaac360`, and start `default.xex`.
 

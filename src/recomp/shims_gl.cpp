@@ -191,6 +191,7 @@ double hle_vorbis_main_wait_ms();                          // hle_vorbis.cpp
 uint64_t shims_job_idle_waits();                            // shims_kernel32.cpp
 uint64_t shims_main_clock_reads();                          // shims_kernel32.cpp
 uint32_t (*g_hostFreeMemory)() = 0;                // the console's free memory in bytes (host_xsdk.cpp), for the log
+void (*g_hostAllocSites)(void (*line)(const char*), const char* when, int last) = 0;  // the console's newlib sites (big_alloc.c)
 uint32_t (*g_hostHeapBytes)() = 0;                 // the console's C heap and big blocks (host_xsdk.cpp)
 // the host heap's parts (host_xsdk.cpp): newlib's arena, the bytes in use in it, the big blocks beside it
 void (*g_hostHeapParts)(uint32_t* arena, uint32_t* inUse, uint32_t* big, uint32_t* fallbacks,
@@ -916,6 +917,13 @@ static void present_and_log() {
                        "pool images %u MB; sound effects %u MB", arena >> 20, inUse >> 20, big >> 20, fallbacks,
                        fallbackBytes >> 20, (unsigned)(lz >> 20), (unsigned)(raw >> 20), (unsigned)(queue >> 20),
                        (unsigned)(pool >> 20), (unsigned)(al_sfx_bytes() >> 20));
+        }
+        // ISAAC360_ALLOC_SITES=1 (the console): newlib's blocks by call site, live at frame 3, then given back since
+        if (g_hostAllocSites && (g_frames == 3 || g_frames == 600 || g_frames == 1800 || g_frames == 3600 ||
+                                 g_frames == 7200)) {
+            char when[32];
+            snprintf(when, sizeof(when), "frame %u", (unsigned)g_frames);
+            g_hostAllocSites(log_line, when, g_frames == 7200);
         }
         // where the guest heap goes (the PC too): its small-block slabs, free blocks and runs, pages given back
         if (g_frames == 3 || g_frames % 600 == 0) {

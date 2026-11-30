@@ -55,6 +55,9 @@ void gl_note_free_memory(uint32_t bytes);           // shims_gl.cpp
 extern "C" size_t spire_big_bytes(void);            // src/recomp/big_alloc.c
 extern "C" void spire_big_fallbacks(size_t* count, size_t* bytes);
 extern "C" size_t spire_sbrk_reserved(void);         // big_alloc.c: newlib's heap's address space (its sbrk)
+extern "C" void spire_alloc_sites_start(void);       // big_alloc.c: ISAAC360_ALLOC_SITES=1
+extern "C" void spire_alloc_sites_dump(void (*line)(const char*), const char* when, int last);
+extern void (*g_hostAllocSites)(void (*line)(const char*), const char* when, int last);
 extern "C" int (*spire_alloc_failed)(void);         // big_alloc.c: a malloc that found no memory asks it, then tries again
 extern std::atomic<bool> g_quitRequested;           // shims_gl.cpp: the game thread quits at its frame's end
 extern void (*g_hostQuit)();
@@ -505,6 +508,11 @@ void* GameMain(void*) {
         size_t eq = args[i].find('=');
         if (args[i] == "--mem" && i + 1 < args.size()) cfg.memSize = (uint32_t)atoi(args[++i].c_str()) << 20;
         else if (eq != std::string::npos && eq > 0) setenv(args[i].substr(0, eq).c_str(), args[i].c_str() + eq + 1, 1);
+    }
+    // newlib's heap by call site until frame 3 (big_alloc.c), logged at frame 3 and later (shims_gl.cpp)
+    if (getenv("ISAAC360_ALLOC_SITES") && atoi(getenv("ISAAC360_ALLOC_SITES"))) {
+        spire_alloc_sites_start();
+        g_hostAllocSites = spire_alloc_sites_dump;
     }
     mkdir("save", 0777);
     // The game lays out for a 960x540 picture, as on a PC at 1920x1080, which it draws there with each pixel doubled:

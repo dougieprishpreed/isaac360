@@ -7,6 +7,8 @@ everything), and the game's runtime DLLs rebased (tools/recomp/rebase.py). Layou
   default.xex            the game (tools/xsdk/build_recomp.sh)
   game/isaac-ng.exe      the game's image (its data sections are read at start-up)
   game/resources/...     resources/packed/*.a (four converted), packed/sfx.pcm and resources/scripts/
+  game/images.i360pak    the prepared image pack: every RGBA PNG decoded as the game decodes it, packed as the
+                         runtime packs a texture (tools/convert/image_pack.py; made again when an archive is newer)
   dlls/                  lua5.3.3r.dll and msvcp140.dll, rebased
   save/                  the game's saves and anything it writes beside itself
   isaac360_args.txt        options (--mem MB: the guest address space; NAME=value: a setting the PC takes from
@@ -22,7 +24,9 @@ Dross, the Burning Basement and the Flooded Caves, and a room of Gapers with a p
 and Wavy Cap), --stress-test tools/stress_test.lua (a new run on Hard, restarted on the seed GXX8 62M6, plays itself for
 ~15 minutes: the known slow rooms and effects, every floor's largest and boss rooms, Exits to the menu and Continues through the pad, then Mom's Heart killed
 on Womb II and the ending once the player opens the big chest) to an overlay copy of the game's
-resources/scripts/main.lua in save/overlay; staging without any removes that copy.
+resources/scripts/main.lua in save/overlay; staging without any removes that copy. --stress-test also adds the line
+ISAAC360_ALLOC_SITES=1 to isaac360_args.txt (newlib's heap by call site until frame 3, big_alloc.c), which staging
+without it takes out.
 Players get the same folder from tools/convert/360convert.py (360convert.exe) and their own default.xex.
 
 Copy the output folder to the console's drive and start default.xex from the dashboard of a console that runs
@@ -34,6 +38,7 @@ import shutil
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, 'tools', 'convert'))
 GAME = os.path.join(ROOT, 'game')
 CONVERTED = os.path.join(ROOT, 'build', 'console_data')
 DLLS = os.path.join(ROOT, 'build', 'recomp', 'dlls')
@@ -68,6 +73,31 @@ def stage_game(out):
         total += os.path.getsize(path)
         copied += copy_if_changed(path, os.path.join(out, 'game', rel))
     return len(files), copied, total
+
+
+def stage_image_pack(out):
+    """game/images.i360pak, made from the archives the console reads (the game's, the converted ones over them) when
+    there is none of this generator's version newer than them."""
+    import image_pack
+    folders = [os.path.join(GAME, 'resources', 'packed'), os.path.join(CONVERTED, 'resources', 'packed')]
+    pack = os.path.join(CONVERTED, 'images.i360pak')
+    if not image_pack.up_to_date(folders, pack):
+        print('making the image pack...')
+        image_pack.build(folders, pack)
+    copied = copy_if_changed(pack, os.path.join(out, 'game', 'images.i360pak'))
+    print('game/images.i360pak: %.1f MB%s' % (os.path.getsize(pack) / 1048576.0, ' (copied)' if copied else ''))
+
+
+def set_arg_line(args_file, line, on):
+    """isaac360_args.txt with the line, or without it."""
+    lines = open(args_file, encoding='utf-8').read().splitlines() if os.path.isfile(args_file) else ['--mem 320']
+    kept = [x for x in lines if x.strip() != line]
+    if on:
+        kept.append(line)
+    if kept != lines:
+        with open(args_file, 'w', newline='\r\n') as f:
+            f.write('\n'.join(kept) + '\n')
+        print('isaac360_args.txt: %s %s' % ('added' if on else 'removed', line))
 
 
 TEST_MARKS = (b'-- isaac360 ending test', b'-- isaac360 effects test', b'-- isaac360 camouflage test',
@@ -111,6 +141,7 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     count, copied, total = stage_game(args.out)
     print('game/: %d files, %.1f MB (%d copied)' % (count, total / 1048576.0, copied))
+    stage_image_pack(args.out)
     for dll in ('lua5.3.3r.dll', 'msvcp140.dll'):
         src = os.path.join(DLLS, dll)
         if not os.path.isfile(src):
@@ -130,6 +161,7 @@ def main():
     if not os.path.isfile(args_file):
         with open(args_file, 'w', newline='\r\n') as f:
             f.write('--mem 320\n')
+    set_arg_line(args_file, 'ISAAC360_ALLOC_SITES=1', args.stress_test)
     with open(os.path.join(args.out, 'README.txt'), 'w', newline='\r\n') as f:
         f.write(README)
     print('staged', os.path.abspath(args.out))
@@ -143,7 +175,8 @@ default.xex from the dashboard of a console that runs homebrew (such as with ABa
 Files
   default.xex        the game
   game\\              your copy of the game's files (do not share them); the archives that
-                     hold sound effects are converted for the console's memory
+                     hold sound effects are converted for the console's memory, and
+                     images.i360pak holds the game's images ready to use (faster loads)
   dlls\\              the game's runtime libraries, prepared for the console
   save\\              saves and the game's settings are written here
   isaac360.log       written each session (start-up, loads, slow frames): send it with a

@@ -138,6 +138,192 @@ static int retry_after_failure(int* tried) {
     return spire_alloc_failed();
 }
 
+/* isaac360: where newlib's heap goes, with ISAAC360_ALLOC_SITES=1 (isaac360_args.txt; staged for the stress test).
+   Console boots 46-52: newlib's heap had 33 MB in use at frame 3 and 18-22 MB later, its arena keeping the peak (the
+   image cache, the raw-kept pixels and xsc ruled out). From the program's start to frame 3 each small block newlib hands
+   out is kept in a table (its pointer, size and call site: three return addresses, the back chain walked with bounds
+   checks, as xsdk has no fault handler) and its free takes it back out; the tables are the kernel's pages, made before
+   the first record. spire_alloc_sites_dump logs the sites by live bytes at frame 3 and later by what they gave back
+   since (the peak's holders); tools/xsdk/alloc_sites.py names them from the build's map. */
+#include <stdio.h>
+
+enum { SITE_SLOTS = 4096, SITE_MAX = SITE_SLOTS * 3 / 4, BLOCK_SLOTS = 1 << 18, BLOCK_MAX = BLOCK_SLOTS * 3 / 4 };
+struct Site {
+    uint32_t ra[3];
+    uint32_t used, count, live, total, liveAtStop;
+};
+struct Block {
+    uint32_t p, n, site;
+};
+static struct Site* g_sites;
+static struct Block* g_blocks;
+static volatile int g_siteLock, g_recording, g_tracking;  /* new blocks; frees */
+static uint32_t g_blockCount, g_dropped, g_siteCount;
+
+static void site_lock(void) {
+    while (__sync_lock_test_and_set(&g_siteLock, 1))
+        while (g_siteLock) {
+        }
+}
+
+static void site_unlock(void) { __sync_lock_release(&g_siteLock); }
+
+static void* raw_pages(uint32_t size) {
+    void* p = NULL;
+    return NT_SUCCESS(NtAllocateVirtualMemory(&p, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, 0)) ? p : NULL;
+}
+
+void spire_alloc_sites_start(void) {
+    if (g_blocks) return;
+    g_sites = (struct Site*)raw_pages(SITE_SLOTS * sizeof(struct Site));
+    g_blocks = g_sites ? (struct Block*)raw_pages(BLOCK_SLOTS * sizeof(struct Block)) : NULL;
+    if (g_blocks) g_recording = g_tracking = 1;
+}
+
+/* The SysV 32-bit frame: the back chain at 0, a function's return address saved at 4 of its caller's frame. Frames
+   up from here: site_record's, the __wrap_ function's, then its caller's (ra[0] saved there by the __wrap_ function)
+   and two more. A chain that does not climb by under 256 KB ends the walk. */
+static __attribute__((noinline)) void call_sites(uint32_t ra[3]) {
+    uintptr_t f = (uintptr_t)__builtin_frame_address(0);
+    int i;
+    ra[0] = ra[1] = ra[2] = 0;
+    for (i = 0; i < 5; ++i) {
+        uintptr_t next = *(volatile uint32_t*)f;
+        if (!next || next <= f || next - f > 256 * 1024 || (next & 7)) return;
+        if (i >= 2) ra[i - 2] = *(volatile uint32_t*)(next + 4);
+        f = next;
+    }
+}
+
+static unsigned block_slot(uint32_t p) { return (unsigned)((p >> 3) * 2654435761u) & (BLOCK_SLOTS - 1); }
+
+/* the site's slot (the lock held), or -1 with the table full */
+static int site_slot(const uint32_t ra[3]) {
+    unsigned h = (unsigned)((ra[0] ^ ra[1] * 31u ^ ra[2] * 131u) * 2654435761u) & (SITE_SLOTS - 1);
+    int k;
+    for (k = 0; k < SITE_SLOTS; ++k, h = (h + 1) & (SITE_SLOTS - 1)) {
+        struct Site* s = &g_sites[h];
+        if (s->used && !memcmp(s->ra, ra, 3 * sizeof(uint32_t))) return (int)h;
+        if (!s->used) {
+            if (g_siteCount >= SITE_MAX) return -1;
+            memcpy(s->ra, ra, 3 * sizeof(uint32_t));
+            s->used = 1;
+            ++g_siteCount;
+            return (int)h;
+        }
+    }
+    return -1;
+}
+
+static __attribute__((noinline)) void site_record(void* p, size_t n) {
+    uint32_t ra[3];
+    call_sites(ra);
+    site_lock();
+    if (!g_recording) {
+        site_unlock();
+        return;
+    }
+    int h = g_blockCount < BLOCK_MAX ? site_slot(ra) : -1;
+    if (h < 0) {
+        ++g_dropped;
+        site_unlock();
+        return;
+    }
+    unsigned b = block_slot((uint32_t)(uintptr_t)p);
+    while (g_blocks[b].p) b = (b + 1) & (BLOCK_SLOTS - 1);
+    g_blocks[b].p = (uint32_t)(uintptr_t)p;
+    g_blocks[b].n = (uint32_t)n;
+    g_blocks[b].site = (uint32_t)h;
+    ++g_blockCount;
+    g_sites[h].count += 1;
+    g_sites[h].live += (uint32_t)n;
+    g_sites[h].total += (uint32_t)n;
+    site_unlock();
+}
+
+static void site_forget(void* p) {
+    if (!p) return;
+    site_lock();
+    if (!g_tracking) {
+        site_unlock();
+        return;
+    }
+    unsigned i = block_slot((uint32_t)(uintptr_t)p);
+    while (g_blocks[i].p && g_blocks[i].p != (uint32_t)(uintptr_t)p) i = (i + 1) & (BLOCK_SLOTS - 1);
+    if (g_blocks[i].p) {
+        g_sites[g_blocks[i].site].live -= g_blocks[i].n;
+        --g_blockCount;
+        /* backward shift, as big_block */
+        unsigned hole = i, j = i;
+        for (;;) {
+            j = (j + 1) & (BLOCK_SLOTS - 1);
+            if (!g_blocks[j].p) break;
+            unsigned home = block_slot(g_blocks[j].p);
+            if (((j - home) & (BLOCK_SLOTS - 1)) >= ((j - hole) & (BLOCK_SLOTS - 1))) {
+                g_blocks[hole] = g_blocks[j];
+                hole = j;
+            }
+        }
+        g_blocks[hole].p = 0;
+    }
+    site_unlock();
+}
+
+/* the sites' lines: at the first call (frame 3; recording stops) by live bytes, later by what they gave back since;
+   the last call ends the tracking (each free looks itself up until then) */
+void spire_alloc_sites_dump(void (*line)(const char*), const char* when, int last) {
+    enum { TOP = 40 };
+    struct Site top[TOP];
+    static unsigned char taken[SITE_SLOTS];
+    int n = 0, first, i, k;
+    uint32_t blocks, dropped, sites, liveSum = 0;
+    if (!g_blocks || !g_tracking) return;
+    site_lock();
+    first = g_recording;
+    g_recording = 0;
+    if (last) g_tracking = 0;
+    memset(taken, 0, sizeof(taken));
+    for (i = 0; i < SITE_SLOTS; ++i) {
+        if (!g_sites[i].used) continue;
+        if (first) g_sites[i].liveAtStop = g_sites[i].live;
+        liveSum += g_sites[i].live;
+    }
+    for (n = 0; n < TOP; ++n) {
+        int best = -1;
+        uint32_t bestV = 0;
+        for (k = 0; k < SITE_SLOTS; ++k) {
+            const struct Site* s = &g_sites[k];
+            if (!s->used || taken[k]) continue;
+            uint32_t v = first ? s->live : (s->liveAtStop > s->live ? s->liveAtStop - s->live : 0);
+            if (v > bestV) {
+                bestV = v;
+                best = k;
+            }
+        }
+        if (best < 0) break;
+        taken[best] = 1;
+        top[n] = g_sites[best];
+    }
+    blocks = g_blockCount;
+    dropped = g_dropped;
+    sites = g_siteCount;
+    site_unlock();
+    /* no lock held from here: the line's logging allocates */
+    char buf[220];
+    snprintf(buf, sizeof(buf), "alloc sites (%s): %u sites, %u blocks recorded, %u KB live, %u not recorded (tables "
+             "full); %s", when, (unsigned)sites, (unsigned)blocks, (unsigned)(liveSum >> 10), (unsigned)dropped,
+             first ? "by live KB now" : "by KB given back since frame 3");
+    line(buf);
+    for (i = 0; i < n; ++i) {
+        uint32_t v = first ? top[i].live : top[i].liveAtStop - top[i].live;
+        snprintf(buf, sizeof(buf), "alloc site: %u KB (%u blocks made, %u KB in all, %u KB live at frame 3, %u now) "
+                 "%08x %08x %08x", (unsigned)(v >> 10), (unsigned)top[i].count, (unsigned)(top[i].total >> 10),
+                 (unsigned)(top[i].liveAtStop >> 10), (unsigned)(top[i].live >> 10), (unsigned)top[i].ra[0],
+                 (unsigned)top[i].ra[1], (unsigned)top[i].ra[2]);
+        line(buf);
+    }
+}
+
 void* __wrap_malloc(size_t n) {
     int tried = 0;
     for (;;) {
@@ -148,14 +334,19 @@ void* __wrap_malloc(size_t n) {
             g_fallbackBytes += n;
         }
         void* p = __real_malloc(n);
+        if (p && g_recording) site_record(p, n);
         if (p || !n || !retry_after_failure(&tried)) return p;
     }
 }
 
 void __wrap_free(void* p) {
     size_t n;
-    if (big_block(p, &n, 1)) release(p);
-    else __real_free(p);
+    if (big_block(p, &n, 1)) {
+        release(p);
+    } else {
+        if (g_tracking) site_forget(p);
+        __real_free(p);
+    }
 }
 
 void* __wrap_calloc(size_t count, size_t size) {
@@ -168,6 +359,7 @@ void* __wrap_calloc(size_t count, size_t size) {
             if (p) return p;
         }
         void* p = __real_calloc(count, size);
+        if (p && g_recording) site_record(p, count * size);
         if (p || !count || !size || !retry_after_failure(&tried)) return p;
     }
 }
@@ -189,6 +381,10 @@ void* __wrap_realloc(void* p, size_t n) {
         int tried = 0;
         for (;;) {
             void* q = __real_realloc(p, n);
+            if (g_tracking && (q || !n)) {            /* moved, or freed (n 0) */
+                site_forget(p);
+                if (q && g_recording) site_record(q, n);
+            }
             if (q || !n || !retry_after_failure(&tried)) return q;
         }
     }
@@ -198,13 +394,24 @@ void* __wrap_realloc(void* p, size_t n) {
 /* newlib's own frees and reallocs, of blocks a caller's malloc may have made */
 void __wrap__free_r(struct _reent* r, void* p) {
     size_t n;
-    if (big_block(p, &n, 1)) release(p);
-    else __real__free_r(r, p);
+    if (big_block(p, &n, 1)) {
+        release(p);
+    } else {
+        if (g_tracking) site_forget(p);
+        __real__free_r(r, p);
+    }
 }
 
 void* __wrap__realloc_r(struct _reent* r, void* p, size_t n) {
     size_t had;
-    if (!big_block(p, &had, 0)) return __real__realloc_r(r, p, n);
+    if (!big_block(p, &had, 0)) {
+        void* q = __real__realloc_r(r, p, n);
+        if (g_tracking && (q || !n)) {
+            site_forget(p);
+            if (q && g_recording) site_record(q, n);
+        }
+        return q;
+    }
     return big_realloc(p, had, n);
 }
 

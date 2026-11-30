@@ -15,13 +15,22 @@
 //     called with the texture given the packed copy (the buffer left unwritten): no reading, inflating, unfiltering
 //     or premultiplying. Palette and RGB images (no named path in gl_vk) are left to the game.
 // Alpha copies of DISK_MIN bytes or more also go to the save folder's imagecache/ (a host thread writes them) and a
-// later start-up loads them from there before anything else. ISAAC360_IMAGE_CACHE=MB sets the memory cache (default
+// later start-up loads them from there before anything else.
+// The prepared pack (360convert: tools/convert/image_pack.py) holds every 8-bit RGBA PNG of the game as the decode
+// leaves it: game/images.i360pak (ISAAC360_IMAGE_PACK=path elsewhere), "I360PAK1", a count, the generator's version,
+// then 64-byte entries sorted by the key (name hashes, size, checksum, decode bits), each with the image's fields and
+// its packed pixels' place.
+// Its images are made from the pack from the first load on, as the drive's copies are. The key's settings byte is
+// only the decoder's bits (4 premultiplied alpha, 8 sRGB: F_a64a50 tests no other), so the PC's decodes (0x37) and the
+// console's (0x77) share keys and the PC checks the pack (ISAAC360_IMAGE_CHECK=1). ISAAC360_IMAGE_DUMP=folder writes
+// every decoded RGBA image there as <key>.i360 (the pack's reference). ISAAC360_IMAGE_CACHE=MB sets the memory cache (default
 // 16, 0: off, the drive's too); ISAAC360_IMAGE_DISK=0 leaves the drive out; ISAAC360_IMAGE_CHECK=1 decodes every load
 // as the game does and compares the pixels and the image's fields with the cached copy (logged when they differ).
 #include "runtime.h"
 #include "game_addrs.h"
 #include "gl_vk.h"
 #include "lz.h"
+#include <algorithm>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,7 +59,7 @@ const uint32_t kSettings = game::kDecoderSettings, kStreamVtable = game::kStream
 // the HUD, items) load once and stay, and copying them all filled newlib's arena, which keeps what it grows to (console
 // boot 46: 36 MB at frame 3, 19 MB in use after); copies of FIRST_LOAD_MIN or more are the kernel's pages (big_alloc.c)
 // and go back whole, and a large image's decode is the one worth sparing at its first reload.
-enum { DISK_MIN = 1u << 20, FORMAT_RGBA = 8, FIRST_LOAD_MIN = 1u << 20 };
+enum { DISK_MIN = 1u << 20, FORMAT_RGBA = 8, FIRST_LOAD_MIN = 1u << 20, DECODE_BITS = 0x0c };
 
 struct CachedImage {
     uint32_t w, h, tw, th, fmt;                     // the image's +0x10, +0x14, +0x18, +0x1C, +0x28 after its decode
@@ -85,6 +94,10 @@ bool checking() {
     if (g_check < 0) g_check = getenv("ISAAC360_IMAGE_CHECK") && atoi(getenv("ISAAC360_IMAGE_CHECK")) ? 1 : 0;
     return g_check != 0;
 }
+const char* dump_dir() {
+    static const char* d = getenv("ISAAC360_IMAGE_DUMP") && *getenv("ISAAC360_IMAGE_DUMP") ? getenv("ISAAC360_IMAGE_DUMP") : 0;
+    return d;
+}
 
 // the decode's stream's file: "h1h2-size-checksum-settings", or empty (not an archive's entry)
 std::string key_of(uint32_t stream) {
@@ -93,7 +106,7 @@ std::string key_of(uint32_t stream) {
     if (!entry || !guest_span(entry, 0x18)) return std::string();
     char k[64];
     snprintf(k, sizeof(k), "%08x%08x-%08x-%08x-%02x", RD32(entry + 4), RD32(entry + 8), RD32(entry + 0x10),
-             RD32(entry + 0x14), RD8(kSettings));
+             RD32(entry + 0x14), RD8(kSettings) & DECODE_BITS);
     return k;
 }
 
@@ -106,6 +119,137 @@ void trim(size_t keep) {
         g_bytes -= oldest->second.packed->size();
         g_cache.erase(oldest);
     }
+}
+
+// ---- the prepared pack
+// 32 bytes in memory (11,356 images: 355 KB): the file's other fields follow from w and h (checked as it is read)
+struct PackEntry {
+    uint32_t key[5];                                // name hashes, size, checksum, decode bits
+    uint16_t w, h;
+    uint32_t offset;
+    uint32_t length;                                // the top bit: one byte a texel
+};
+const uint32_t ALPHA_BIT = 0x80000000u;
+
+uint32_t next_pow2(uint32_t v) {
+    uint32_t r = 1;
+    while (r < v) r <<= 1;
+    return r;
+}
+
+uint32_t ratio_bits(uint32_t n, uint32_t p) {
+    float f = (float)n / (float)p;
+    uint32_t b;
+    memcpy(&b, &f, 4);
+    return b;
+}
+const char kPackMagic[8] = {'I', '3', '6', '0', 'P', 'A', 'K', '1'};
+std::vector<PackEntry> g_pack;
+bool g_packOpened = false;
+#if defined(_WIN32)
+FILE* g_packFile = 0;
+#else
+int g_packFd = -1;
+#endif
+uint64_t g_packHits = 0;
+
+uint32_t le32(const uint8_t* q) { return (uint32_t)q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24; }
+
+bool pack_read(uint64_t offset, uint32_t length, uint8_t* out) {
+#if defined(_WIN32)
+    if (!g_packFile || _fseeki64(g_packFile, (long long)offset, SEEK_SET)) return false;
+    return fread(out, 1, length, g_packFile) == length;
+#else
+    return g_packFd >= 0 && pread(g_packFd, out, length, (off_t)offset) == (ssize_t)length;
+#endif
+}
+
+// the pack's index, read at the first decode (the lock held); none: every image decodes as before
+void pack_open() {
+    if (g_packOpened) return;
+    g_packOpened = true;
+    std::string path = getenv("ISAAC360_IMAGE_PACK") ? getenv("ISAAC360_IMAGE_PACK")
+                                                      : recomp_config().gameDir + "/images.i360pak";
+#if defined(_WIN32)
+    g_packFile = fopen(path.c_str(), "rb");
+#else
+    g_packFd = open(path.c_str(), O_RDONLY);
+#endif
+    uint8_t head[16];
+    if (!pack_read(0, 16, head) || memcmp(head, kPackMagic, 8)) {
+        recomp_log("image cache: no prepared pack at %s (images decode as they load)", path.c_str());
+        return;
+    }
+    const uint32_t count = le32(head + 8);
+    if (count > 200000) {
+        recomp_log("image cache: the prepared pack %s is unreadable", path.c_str());
+        return;
+    }
+    // read 256 entries at a time; an entry whose fields are not what its size gives is left out (decoded as before)
+    g_pack.reserve(count);
+    static uint8_t raw[256 * 64];                   // one call (the lock held): off the thread's stack
+    uint32_t odd = 0;
+    for (uint32_t i = 0; i < count; i += 256) {
+        const uint32_t n = count - i < 256 ? count - i : 256;
+        if (!pack_read(16 + (uint64_t)i * 64, n * 64, raw)) {
+            recomp_log("image cache: the prepared pack %s is unreadable", path.c_str());
+            std::vector<PackEntry>().swap(g_pack);
+            return;
+        }
+        for (uint32_t j = 0; j < n; ++j) {
+            uint32_t f[16];
+            for (int k = 0; k < 16; ++k) f[k] = le32(&raw[(size_t)j * 64 + 4 * k]);
+            const uint32_t w = f[5], h = f[6];
+            if (!w || !h || w > 0xffff || h > 0xffff || f[7] != next_pow2(w) || f[8] != next_pow2(h) ||
+                f[9] != FORMAT_RGBA || f[10] != ratio_bits(w, f[7]) || f[11] != ratio_bits(h, f[8]) || f[12] > 1 ||
+                !f[14] || (f[14] & ALPHA_BIT)) {
+                ++odd;
+                continue;
+            }
+            PackEntry e;
+            memcpy(e.key, f, sizeof(e.key));
+            e.w = (uint16_t)w;
+            e.h = (uint16_t)h;
+            e.offset = f[13];
+            e.length = f[14] | (f[12] ? ALPHA_BIT : 0);
+            g_pack.push_back(e);
+        }
+    }
+    recomp_log("image cache: the prepared pack %s holds %u images (%u left out), %u KB of index",
+               path.c_str(), (unsigned)g_pack.size(), odd, (unsigned)(g_pack.capacity() * sizeof(PackEntry) >> 10));
+}
+
+bool key_numbers(const std::string& key, uint32_t out[5]) {
+    unsigned a, b, c, d, e;
+    if (sscanf(key.c_str(), "%8x%8x-%8x-%8x-%2x", &a, &b, &c, &d, &e) != 5) return false;
+    out[0] = a; out[1] = b; out[2] = c; out[3] = d; out[4] = e;
+    return true;
+}
+
+const PackEntry* pack_find(const std::string& key) {
+    uint32_t k[5];
+    if (g_pack.empty() || !key_numbers(key, k)) return 0;
+    size_t lo = 0, hi = g_pack.size();
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        const int c = memcmp(g_pack[mid].key, k, sizeof(k)) == 0 ? 0 :
+            std::lexicographical_compare(g_pack[mid].key, g_pack[mid].key + 5, k, k + 5) ? -1 : 1;
+        if (c == 0) return &g_pack[mid];
+        if (c < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return 0;
+}
+
+bool pack_load(const PackEntry& e, CachedImage& img) {
+    const uint32_t length = e.length & ~ALPHA_BIT;
+    std::vector<uint8_t> bytes(length);
+    if (!length || !pack_read(e.offset, length, &bytes[0])) return false;
+    img.w = e.w; img.h = e.h; img.tw = next_pow2(e.w); img.th = next_pow2(e.h); img.fmt = FORMAT_RGBA;
+    img.ratioX = ratio_bits(img.w, img.tw); img.ratioY = ratio_bits(img.h, img.th); img.alpha = (e.length & ALPHA_BIT) != 0;
+    img.packed = std::make_shared<std::vector<uint8_t> >(std::move(bytes));
+    img.lastUse = gl_frame_count();
+    return true;
 }
 
 // ---- the drive's copies: imagecache/<key>.i360, "I360IMG1", w, h, tw, th, fmt, ratioX, ratioY, alpha, the packed bytes
@@ -188,7 +332,7 @@ void disk_writer(void* arg) {
     DiskWrite* w = (DiskWrite*)arg;
     std::string tmp = w->path + ".part";
 #if defined(_WIN32)
-    _mkdir(disk_dir().c_str());
+    _mkdir(dump_dir() ? dump_dir() : disk_dir().c_str());
     FILE* f = fopen(tmp.c_str(), "wb");
     bool ok = f && fwrite(&w->bytes[0], 1, w->bytes.size(), f) == w->bytes.size();
     if (f) fclose(f);
@@ -197,7 +341,7 @@ void disk_writer(void* arg) {
         ok = rename(tmp.c_str(), w->path.c_str()) == 0;
     }
 #else
-    mkdir(disk_dir().c_str(), 0777);
+    mkdir(dump_dir() ? dump_dir() : disk_dir().c_str(), 0777);
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
     bool ok = fd >= 0 && write(fd, &w->bytes[0], w->bytes.size()) == (ssize_t)w->bytes.size();
     if (fd >= 0) close(fd);
@@ -207,20 +351,29 @@ void disk_writer(void* arg) {
     delete w;
 }
 
-// a large alpha copy to the drive, written on a thread of its own (the lock held)
+// a large alpha copy to the drive, written on a thread of its own (the lock held); with ISAAC360_IMAGE_DUMP every
+// decoded image to that folder
 void disk_store(const std::string& key, const CachedImage& img) {
-    if (!disk_on() || !img.alpha || img.packed->size() < DISK_MIN || g_onDisk.count(key)) return;
-    g_onDisk.insert(key);
+    const bool dump = dump_dir() != 0;
+    // the pack's images are read from the pack (a decode of one happens only in the check)
+    if (!dump && (!disk_on() || !img.alpha || img.packed->size() < DISK_MIN || g_onDisk.count(key) || pack_find(key)))
+        return;
+    if (!dump) g_onDisk.insert(key);
     DiskWrite* w = new DiskWrite;
-    w->path = disk_dir() + "/" + key + ".i360";
+    w->path = (dump ? std::string(dump_dir()) : disk_dir()) + "/" + key + ".i360";
     w->bytes.assign(kMagic, kMagic + 8);
     const uint32_t v[8] = {img.w, img.h, img.tw, img.th, img.fmt, img.ratioX, img.ratioY, img.alpha ? 1u : 0u};
     for (int i = 0; i < 8; ++i)
         for (int k = 0; k < 4; ++k) w->bytes.push_back((uint8_t)(v[i] >> (8 * k)));
     w->bytes.insert(w->bytes.end(), img.packed->begin(), img.packed->end());
     ++g_diskWrites;
-    recomp_log("image cache: %s to the drive (%ux%u, %u KB packed)", key.c_str(), img.tw, img.th,
-               (unsigned)(img.packed->size() >> 10));
+    if (!dump)
+        recomp_log("image cache: %s to the drive (%ux%u, %u KB packed)", key.c_str(), img.tw, img.th,
+                   (unsigned)(img.packed->size() >> 10));
+    if (dump) {
+        disk_writer(w);                             // the dump's files in order, on the game's thread
+        return;
+    }
     if (!host_thread_start(disk_writer, w, 64u << 10, "io")) {
         g_onDisk.erase(key);                        // no thread: written at a later load
         delete w;
@@ -255,6 +408,7 @@ extern "C" int hle_image_decode(X86* c) {
     if (key.empty()) return 0;
     CachedImage img = CachedImage();
     bool have = false, fromDisk = false;
+    const PackEntry* packed = 0;
     {
         std::lock_guard<std::mutex> l(g_lock);
         std::unordered_map<std::string, CachedImage>::iterator it = g_cache.find(key);
@@ -262,10 +416,21 @@ extern "C" int hle_image_decode(X86* c) {
             it->second.lastUse = gl_frame_count();
             img = it->second;
             have = true;
-        } else if (disk_on()) {
-            disk_list();
-            fromDisk = g_onDisk.count(key) != 0;
+        } else {
+            pack_open();
+            packed = pack_find(key);
+            if (!packed && disk_on()) {
+                disk_list();
+                fromDisk = g_onDisk.count(key) != 0;
+            }
         }
+    }
+    if (!have && packed && !dump_dir()) {
+        MainStep step("image cache: reading an image from the prepared pack");
+        have = pack_load(*packed, img);
+        std::lock_guard<std::mutex> l(g_lock);
+        if (have) ++g_packHits;
+        else recomp_log("image cache: %s unreadable in the prepared pack", key.c_str());
     }
     if (!have && fromDisk) {
         MainStep step("image cache: reading an image's copy from the drive");
@@ -276,7 +441,7 @@ extern "C" int hle_image_decode(X86* c) {
         recomp_log("image cache: %s %s from the drive (%ux%u, %u KB packed)", key.c_str(), have ? "loaded" : "unreadable",
                    img.tw, img.th, have ? (unsigned)(img.packed->size() >> 10) : 0u);
     }
-    if (!have || checking()) {
+    if (!have || checking() || dump_dir()) {
         std::lock_guard<std::mutex> l(g_lock);
         g_decoding[self] = key;
         ++g_misses;
@@ -350,7 +515,7 @@ extern "C" int hle_image_upload(X86* c) {
     if (img.fmt != FORMAT_RGBA || !buf || buf >= g_mem_size || bytes > g_mem_size - buf || bytes > budget() * 4 ||
         !img.tw || !img.th)
         return 0;
-    if (bytes < FIRST_LOAD_MIN && !checking()) {
+    if (bytes < FIRST_LOAD_MIN && !checking() && !dump_dir()) {
         std::lock_guard<std::mutex> l(g_lock);
         if (g_seen.insert(key).second) return 0;    // its first load: not copied (a second one is)
     }
@@ -364,6 +529,8 @@ extern "C" int hle_image_upload(X86* c) {
             if (old != g_cache.end()) {
                 had = old->second;
                 have = true;
+            } else if (const PackEntry* e = pack_find(key)) {
+                have = pack_load(*e, had);
             } else if (g_onDisk.count(key)) {
                 have = disk_load(key, had);
             }
@@ -416,7 +583,7 @@ void hle_image_store(const std::string& key, const std::shared_ptr<const std::ve
 // the room lines' counts, and the cache's share of host memory
 void hle_image_stats(uint64_t* hits, uint64_t* misses, uint64_t* hitBytes, size_t* bytes) {
     std::lock_guard<std::mutex> l(g_lock);
-    *hits = g_hits;
+    *hits = g_hits;                                 // the pack's among them
     *misses = g_misses;
     *hitBytes = g_hitBytes;
     *bytes = g_bytes;
