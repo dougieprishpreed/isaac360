@@ -142,6 +142,11 @@ HOST = {
     # a sprite layer quad's corners scaled and rotated about an origin (shims_rplus.cpp): ~1,400 each a frame in Hush
     0xa10950: 'hle_quad_scale',               # this ecx, the origin, the scale; ret 8
     0xa10760: 'hle_quad_rotate',              # this ecx, the origin, the angle in xmm2; ret 4
+    # float helpers the gibs and Hush call thousands of times a frame (shims_rplus.cpp; all xmm0 in, ret)
+    0x41d520: 'hle_sin_wrap',                 # sin of xmm0's float through the CRT's SSE2 sin
+    0x41d540: 'hle_cos_wrap',                 # and cos
+    0x6a8120: 'hle_depth_key',                # a sprite's depth key: max(floor(x * 100 + 10030.5), 10000), unsigned
+    0xaefca0: 'hle_ftoui',                    # the CRT's float to unsigned (eax)
     # the image cache (hle_image.cpp): KAGE::Graphics::ImagePng's decode and its upload
     0xa64a50: 'hle_image_decode',             # decode (this ecx, the stream, a word; ret 8)
     0xa69b30: 'hle_image_upload',             # upload (this ecx, the buffer's pointer's address; ret 4)

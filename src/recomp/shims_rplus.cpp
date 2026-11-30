@@ -916,3 +916,130 @@ extern "C" int hle_quad_rotate(X86* c) {
     c->r[4] = esp + 8;
     return 1;
 }
+
+
+// ---- float helpers the gibs and Hush call thousands of times a frame
+// After the Death card or Mama Mega! (twenty deaths at once) a frame calls F_6a8120 ~5,000 times (a sprite's depth
+// key: max(floor(x * 100 + 10030 + 0.5), 10000) as an unsigned) and the CRT's float-to-unsigned F_aefca0 as often; in
+// Hush's fight the float sin and cos wrappers F_41d520 and F_41d540 run ~1,300 times a frame each. Translated, each
+// is an x87 or SSE round trip through memory (a load right after its store, which the console's core stalls on) and
+// an import's dispatch (floor, the CRT's SSE2 sin and cos), for a few float operations. Here: the same operations in
+// the same order, and the same host sin, cos and floor the imports run (shims_crt.cpp), so the same bits; the
+// registers as the game's code leaves them (eax; xmm0's lanes; ecx where it writes it). ISAAC360_MATH_HOOKS=0 runs
+// the game's code; ISAAC360_MATH_HOOK_CHECK=1 runs both and compares (differences logged, the game's result kept).
+namespace {
+const bool g_mathHooks = !getenv("ISAAC360_MATH_HOOKS") || atoi(getenv("ISAAC360_MATH_HOOKS")) != 0;
+const bool g_mathCheck = getenv("ISAAC360_MATH_HOOK_CHECK") && atoi(getenv("ISAAC360_MATH_HOOK_CHECK")) != 0;
+bool g_mathInCheck = false;
+uint64_t g_mathChecked = 0, g_mathDiffer = 0;
+
+struct MathOut {
+    uint32_t eax, ecx;
+    uint32_t xmm0[4];
+    bool ecxSet;
+};
+
+// the game's own function from here (its frame below this one), then its registers against the host's
+void math_check(X86* c, const char* what, uint32_t fn, const MathOut& host) {
+    const uint32_t esp = c->r[4];
+    c->r[4] = esp - 64;
+    g_mathInCheck = true;
+    guest_call(c, fn, 0, 0, true);
+    g_mathInCheck = false;
+    ++g_mathChecked;
+    bool same = c->r[0] == host.eax && (!host.ecxSet || c->r[1] == host.ecx);
+    for (int i = 0; i < 4; ++i) same = same && c->x[0].u[i] == host.xmm0[i];
+    if (!same && ++g_mathDiffer <= 20)
+        recomp_log("math hook check: %s: the game's eax %08x xmm0 %08x %08x %08x %08x, the host's eax %08x xmm0 %08x %08x "
+                   "%08x %08x", what, c->r[0], c->x[0].u[0], c->x[0].u[1], c->x[0].u[2], c->x[0].u[3], host.eax,
+                   host.xmm0[0], host.xmm0[1], host.xmm0[2], host.xmm0[3]);
+    if ((g_mathChecked & (g_mathChecked - 1)) == 0 && g_mathChecked >= 1024)
+        recomp_log("math hook check: %llu calls compared, %llu differ", (unsigned long long)g_mathChecked,
+                   (unsigned long long)g_mathDiffer);
+    c->r[4] = esp + 4;                              // the return address
+}
+
+// F_aefca0's SSE2 path (the CPU level at 0xC7162C below 6, which the emulated CPUID gives): xmm0's float, truncated,
+// as an unsigned; out of range (or NaN), all ones (and ecx the indefinite integer of the NaN at 0xB1A4D0)
+uint32_t ftoui(float f, MathOut& out) {
+    uint32_t bits;
+    memcpy(&bits, &f, 4);
+    const bool sign = (bits >> 31) != 0;
+    const uint32_t twice = bits << 1;
+    if (sign ? twice < 0x7F000000u : twice < 0x9E000000u) return (uint32_t)(int32_t)f;
+    if (!sign && twice < 0x9F000000u) return (twice << 7) | 0x80000000u;
+    out.ecx = 0x80000000u;                          // cvttss2si of a NaN
+    out.ecxSet = true;
+    return 0xFFFFFFFFu;
+}
+
+bool cpu_level_ok() { return RD32(0xC7162C) < 6; }
+}  // namespace
+
+// F_aefca0 (the CRT's float to unsigned: xmm0's first float; eax; ret)
+extern "C" int hle_ftoui(X86* c) {
+    if (!g_mathHooks || g_mathInCheck || !cpu_level_ok()) return 0;
+    MathOut out = MathOut();
+    out.eax = ftoui(c->x[0].f[X32(0)], out);
+    for (int i = 0; i < 4; ++i) out.xmm0[i] = c->x[0].u[i];
+    if (g_mathCheck) {
+        math_check(c, "ftoui", 0xaefca0, out);
+        return 1;
+    }
+    c->r[0] = out.eax;
+    if (out.ecxSet) c->r[1] = out.ecx;
+    c->r[4] += 4;
+    return 1;
+}
+
+// F_6a8120 (a sprite's depth key: xmm0's first float; eax; ret): x * 100 + 10030 + 0.5 in floats, floored as a double
+// and stored as a float (exact: a float's floor is a float), at least 10000 (maxss), then F_aefca0. xmm0 ends as that
+// float with its upper lanes zero (it came back from memory with movss).
+extern "C" int hle_depth_key(X86* c) {
+    if (!g_mathHooks || g_mathInCheck || !cpu_level_ok()) return 0;
+    float x = c->x[0].f[X32(0)];
+    x = x * RDF(0xBAA9D0);
+    x = x + RDF(0xBAAC38);
+    x = x + RDF(0xBAA2D0);
+    const float floored = (float)floor((double)x);
+    const float least = RDF(0xBAAC34);
+    const float key = floored > least ? floored : least;   // maxss: the second operand unless the first is greater
+    MathOut out = MathOut();
+    X86Xmm v;
+    memset(&v, 0, sizeof(v));
+    v.f[X32(0)] = key;
+    for (int i = 0; i < 4; ++i) out.xmm0[i] = v.u[i];
+    out.eax = ftoui(key, out);
+    if (g_mathCheck) {
+        math_check(c, "depth key", 0x6a8120, out);
+        return 1;
+    }
+    c->x[0] = v;
+    c->r[0] = out.eax;
+    if (out.ecxSet) c->r[1] = out.ecx;
+    c->r[4] += 4;
+    return 1;
+}
+
+// F_41d520 and F_41d540 (sin and cos of xmm0's first float; ret): to a double in xmm0's low half, the CRT's SSE2 sin
+// or cos on it (the host's, as shims_crt.cpp's LIBM1), the result's float into the first lane (its double's high half
+// stays in the second, as cvtsd2ss leaves it)
+static int trig_wrap(X86* c, bool isSin, uint32_t fn) {
+    if (!g_mathHooks || g_mathInCheck) return 0;
+    X86Xmm v = c->x[0];
+    v.d[0] = (double)v.f[X32(0)];
+    v.d[0] = isSin ? sin(v.d[0]) : cos(v.d[0]);
+    v.f[X32(0)] = (float)v.d[0];
+    MathOut out = MathOut();
+    out.eax = c->r[0];
+    for (int i = 0; i < 4; ++i) out.xmm0[i] = v.u[i];
+    if (g_mathCheck) {
+        math_check(c, isSin ? "sin" : "cos", fn, out);
+        return 1;
+    }
+    c->x[0] = v;
+    c->r[4] += 4;
+    return 1;
+}
+extern "C" int hle_sin_wrap(X86* c) { return trig_wrap(c, true, 0x41d520); }
+extern "C" int hle_cos_wrap(X86* c) { return trig_wrap(c, false, 0x41d540); }
