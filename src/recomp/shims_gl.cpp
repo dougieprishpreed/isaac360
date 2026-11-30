@@ -10,6 +10,7 @@ void crt_start_files(char* out, size_t size);  // shims_crt.cpp
 #include "vfile.h"
 #include <atomic>
 #include <chrono>
+#include <ctype.h>
 #include <map>
 #include <mutex>
 #include <set>
@@ -250,6 +251,15 @@ static void write_bmp(const std::string& path, const std::vector<uint8_t>& px, i
     recomp_log("screenshot %s", path.c_str());
 }
 
+// a test script's "shot: <name>" (Lua, shims_crt.cpp): the next frame shown to <out>/shot_<name>.bmp, so two runs of one
+// script are compared at the same moment of the game whatever their frame numbers
+static std::string g_namedShot;
+void gl_shot_named(const char* name) {
+    g_namedShot.clear();
+    for (const char* p = name; *p && *p != '\n' && *p != '\r' && g_namedShot.size() < 40; ++p)
+        g_namedShot += isalnum((unsigned char)*p) ? *p : '_';
+}
+
 // ISAAC360_SHOTS="frame,frame,..." on the Vulkan path: the default framebuffer to <out>/shot_N.bmp, and with
 // ISAAC360_SHOT_TARGETS each texture the game renders to as shot_N_tex<name>.bmp (recomp_out_dir)
 void gl_vk_shot(uint32_t frame) {
@@ -272,6 +282,10 @@ void gl_vk_shot(uint32_t frame) {
             snprintf(name, sizeof(name), "/effect_%05u_%s.bmp", frame, effect);
             write_bmp(recomp_out_dir() + name, px, w, h);
         }
+    }
+    if (!g_namedShot.empty()) {
+        if (gl_vk_read_frame(px, w, h)) write_bmp(recomp_out_dir() + "/shot_" + g_namedShot + ".bmp", px, w, h);
+        g_namedShot.clear();
     }
     if (!shots.count(frame)) return;
     if (gl_vk_read_frame(px, w, h)) {
@@ -675,10 +689,15 @@ void load_frames_present() {
     LoadScreen& s = g_load;
     Clock::time_point now = Clock::now();
     double ran = std::chrono::duration<double, std::milli>(now - s.presented).count();
-    if (s.armed && (s.injected || ran > 100.0))
+    if (s.armed && (s.injected || ran > 100.0)) {
+        // the loading picture's number (F_951f60: loadimages-%03u.png, the game's field +0x17C of [0xC72A20] mod 56
+        // plus 1)
+        const uint32_t owner = RD32(0xc72a20u);
+        const uint32_t pick = owner && owner + 0x180 <= g_mem_size ? RD32(owner + 0x17c) : 0;
         recomp_log("load frames: frame %u ran %.0f ms, the loading screen presented %u times in it (the main thread's "
-                   "chores read the clock %u times, at most %.1f ms apart)", g_frames, ran, s.injected, s.chances,
-                   s.longestGap);
+                   "chores read the clock %u times, at most %.1f ms apart); loading picture %u (field %u)", g_frames, ran,
+                   s.injected, s.chances, s.longestGap, pick % 56 + 1, pick);
+    }
     uint32_t m = replay || stall ? RD32(kManager) : 0;
     uint32_t a = m ? load_picture(m, 0) : 0;
     gl_vk_record_frames(a != 0 && replay);
@@ -699,6 +718,23 @@ void load_frames_present() {
     s.armed = true;
 }
 }  // namespace
+
+// A video's decoded frames: theoraplayer's video manager has each new clip keep 16 frames ahead (game_addrs.h
+// kVideoPrecacheOff, set at start-up), each a 1024-wide RGBA frame in the game's heap: 34 MB for a 960x540 video.
+// Console boot 46 had ~20 MB free at the ending after a run through every floor: the ending video's two 4 MB render
+// target allocations failed (a white video) and the menu after it ran out of memory. The decoding is the host's
+// (hle_theora.cpp) and keeps far ahead of 30 frames a second, so ISAAC360_VIDEO_FRAMES (default 4, ~9 MB a clip;
+// 0 leaves the game's 16) frames are kept. Each present, before any clip (the intro's is made after frame 2).
+static void video_precache_clamp() {
+    static const int frames = getenv("ISAAC360_VIDEO_FRAMES") ? atoi(getenv("ISAAC360_VIDEO_FRAMES")) : 4;
+    if (frames <= 0) return;
+    const uint32_t manager = RD32(game::kVideoManagerPtr);
+    if (!manager || manager + game::kVideoPrecacheOff + 4 > g_mem_size) return;
+    const uint32_t had = RD32(manager + game::kVideoPrecacheOff);
+    if (had <= (uint32_t)frames) return;
+    WR32(manager + game::kVideoPrecacheOff, (uint32_t)frames);
+    recomp_log("video: clips keep %d decoded frames ahead instead of %u (ISAAC360_VIDEO_FRAMES)", frames, had);
+}
 
 static void present_and_log() {
     static Clock::time_point lastEnd = Clock::now();
@@ -759,6 +795,7 @@ static void present_and_log() {
         audit_frame(game - slept);
     }
     ++g_frames;
+    video_precache_clamp();
     if (g_quitRequested.load()) {
         if (gl_vk_enabled()) gl_vk_wait_idle();
         log_room();

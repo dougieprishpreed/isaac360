@@ -138,6 +138,10 @@ HOST = {
     0xa0f500: 'hle_game_delete',              # operator delete (the block; cdecl)
     0xaef15c: 'hle_game_delete',              # sized operator delete (the block, its size; cdecl)
     0xa15040: 'hle_uniform_find',             # a shader's uniform by name (this ecx, the name, a word; ret 8)
+    0xa14c00: 'hle_uniform_set',              # a shader's uniform set (this ecx, name, type, value, a word; ret 0x10)
+    # a sprite layer quad's corners scaled and rotated about an origin (shims_rplus.cpp): ~1,400 each a frame in Hush
+    0xa10950: 'hle_quad_scale',               # this ecx, the origin, the scale; ret 8
+    0xa10760: 'hle_quad_rotate',              # this ecx, the origin, the angle in xmm2; ret 4
     # the image cache (hle_image.cpp): KAGE::Graphics::ImagePng's decode and its upload
     0xa64a50: 'hle_image_decode',             # decode (this ecx, the stream, a word; ret 8)
     0xa69b30: 'hle_image_upload',             # upload (this ecx, the buffer's pointer's address; ret 4)

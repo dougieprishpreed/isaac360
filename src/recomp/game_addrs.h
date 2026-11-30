@@ -40,4 +40,7 @@ const uint32_t kJobWorkerLockReturn = 0xa9e9b7;
 // thiscall, ret 0xC), the game's typed allocator (F_a230b0(type, &size64), stdcall) and the decoder's settings byte
 // (4: premultiplied alpha, 8: sRGB textures); translate.py HOST hooks the decode (F_a64a50) and the upload (F_a69b30)
 const uint32_t kImagePngVtable = 0xb9ff84, kImageSetSize = 0xa12d50, kTypedAlloc = 0xa230b0, kDecoderSettings = 0xc798e4;
+// theoraplayer's TheoraVideoManager (the pointer at 0xC78D9C): the decoded frames each new clip keeps ahead at +0x24
+// (createVideoClip, F_a8ab60, reads it; F_a8c430 sets it to 16 at start-up)
+const uint32_t kVideoManagerPtr = 0xc78d9c, kVideoPrecacheOff = 0x24;
 }  // namespace game

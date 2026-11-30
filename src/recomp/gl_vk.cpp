@@ -1847,11 +1847,18 @@ std::deque<PackJob> g_packQueue, g_packDone;
 bool g_packerStarted = false;
 uint32_t g_packGen = 0;
 size_t g_packHeld = 0;                              // the raw pixels of jobs not collected yet
+// of them, textures under RAW_KEPT_MIN: newlib's blocks (big_alloc.c), at most PACK_HELD_SMALL waiting (the start-up's
+// ~1,000 small images queued up to PACK_HELD of them, and newlib's arena keeps what it grows to)
+size_t g_packHeldSmall = 0;
+enum { PACK_HELD_SMALL = 2 << 20 };
 // A packed texture not drawn yet keeps its raw pixels too, so its first draw makes its image without unpacking: a
 // door's new textures are drawn a frame or two after their upload, and unpacking them took 40-110 ms of the door's
 // frame on the console (boot 14). Up to RAW_KEPT, the oldest let go first, each for at most two seconds, and all of
-// them when an image finds no memory.
-enum { RAW_KEPT = 24 << 20, RAW_KEPT_FRAMES = 120 };
+// them when an image finds no memory. Only pixels of RAW_KEPT_MIN or more (a small texture's unpacking is quick): the
+// C heap keeps the memory it grows to, and the small ones a start-up kept (10 MB at frame 3) left newlib's arena at
+// 36 MB with 19 in use for the rest of console boot 46; from RAW_KEPT_MIN up blocks are the kernel's pages, given back
+// whole (big_alloc.c's BIG).
+enum { RAW_KEPT = 24 << 20, RAW_KEPT_FRAMES = 120, RAW_KEPT_MIN = 64 << 10 };
 // Optional memory, the speed caches (the packer's queue past PACK_HELD_SHORT, the raw pixels kept for first draws, the
 // reload pool's images), is taken only while the console keeps CACHE_FLOOR free besides it: they hold memory for speed
 // and must never be what runs the console out (boot 38). Checked before they grow, not trimmed after. The PC has no
@@ -1910,11 +1917,13 @@ bool gl_vk_pack_lock_free() {
 }
 namespace {
 
-// the game's thread waits until the packer holds no more than limit bytes of raw pixels besides adding (or none)
-void wait_for_packer(size_t limit, size_t adding) {
+// the game's thread waits until the packer holds no more than limit bytes of raw pixels besides adding (or none); small:
+// of the small textures' (g_packHeldSmall)
+void wait_for_packer(size_t limit, size_t adding, bool small = false) {
     MainStep step("gl_vk: waiting for the texture packer");
     collect_packed();
-    while (g_packerStarted && g_packHeld && g_packHeld + adding > limit) {
+    size_t& held = small ? g_packHeldSmall : g_packHeld;
+    while (g_packerStarted && held && held + adding > limit) {
         {
             std::unique_lock<std::mutex> l(g_packLock);
             if (g_packDone.empty()) g_packDoneWake.wait_for(l, std::chrono::milliseconds(50));
@@ -1935,10 +1944,14 @@ void pack_later(uint32_t name, Texture& t, std::vector<uint8_t>& rgba, const std
         log_once("gl_vk: the packer holds %u MB; uploads wait for it", (unsigned)(g_packHeld >> 20));
         wait_for_packer(held, rgba.size());
     }
+    const bool small = rgba.size() < RAW_KEPT_MIN;
+    if (small && g_packHeldSmall + rgba.size() > PACK_HELD_SMALL && g_packerStarted)
+        wait_for_packer(PACK_HELD_SMALL, rgba.size(), true);
     t.raw.reset(new std::vector<uint8_t>());
     t.raw->swap(rgba);
     g_packedBytes += t.raw->size();
     g_packHeld += t.raw->size();
+    if (small) g_packHeldSmall += t.raw->size();
     std::lock_guard<std::mutex> l(g_packLock);
     if (!g_packerStarted) {
         g_packerStarted = true;
@@ -1962,6 +1975,7 @@ void collect_packed() {
     }
     for (size_t i = 0; i < done.size(); ++i) {
         g_packHeld -= done[i].raw->size();
+        if (done[i].raw->size() < RAW_KEPT_MIN) g_packHeldSmall -= done[i].raw->size();
         if (!done[i].key.empty())                       // a first load: the image cache's copy
             hle_image_store(done[i].key, std::make_shared<const std::vector<uint8_t> >(done[i].lz), done[i].alpha);
         std::map<uint32_t, Texture>::iterator it = g_textures.find(done[i].name);
@@ -1971,7 +1985,7 @@ void collect_packed() {
         t.packed = (uint32_t)t.lz.size();
         g_packedBytes += t.lz.size();
         size_t n = t.raw->size();
-        if (!t.img.image && n <= RAW_KEPT && room_for(n)) {
+        if (!t.img.image && n >= RAW_KEPT_MIN && n <= RAW_KEPT && room_for(n)) {
             release_kept_raw(RAW_KEPT - n);
             t.rawKept = true;
             t.keptFrame = gl_frame_count();
@@ -2145,7 +2159,8 @@ bool take_named(uint32_t name, Texture& t, uint32_t pixels, uint32_t format, uin
     t.packed = (uint32_t)t.lz.size();
     g_packedBytes += t.lz.size();
     t.gen = ++g_packGen;
-    if (next.filled && !next.alpha && next.bytes <= RAW_KEPT && room_for(next.bytes) && pixels < g_mem_size &&
+    if (next.filled && !next.alpha && next.bytes >= RAW_KEPT_MIN && next.bytes <= RAW_KEPT && room_for(next.bytes) &&
+        pixels < g_mem_size &&
         next.bytes <= g_mem_size - pixels) {
         // the first draw makes the image from these, as from the packer's kept ones (collect_packed)
         t.raw.reset(new std::vector<uint8_t>(g_mem + pixels, g_mem + pixels + next.bytes));

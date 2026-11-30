@@ -46,7 +46,11 @@ uint32_t gl_frame_count();                          // shims_gl.cpp
 namespace {
 const uint32_t kImagePngVtable = game::kImagePngVtable, kSetSize = game::kImageSetSize, kTypedAlloc = game::kTypedAlloc;
 const uint32_t kSettings = game::kDecoderSettings, kStreamVtable = game::kStreamVtable;
-enum { DISK_MIN = 1u << 20, FORMAT_RGBA = 8 };
+// A small image (under FIRST_LOAD_MIN of RGBA) is cached from its second load: the start-up's ~1,000 images (menus,
+// the HUD, items) load once and stay, and copying them all filled newlib's arena, which keeps what it grows to (console
+// boot 46: 36 MB at frame 3, 19 MB in use after); copies of FIRST_LOAD_MIN or more are the kernel's pages (big_alloc.c)
+// and go back whole, and a large image's decode is the one worth sparing at its first reload.
+enum { DISK_MIN = 1u << 20, FORMAT_RGBA = 8, FIRST_LOAD_MIN = 1u << 20 };
 
 struct CachedImage {
     uint32_t w, h, tw, th, fmt;                     // the image's +0x10, +0x14, +0x18, +0x1C, +0x28 after its decode
@@ -61,6 +65,7 @@ std::unordered_map<std::string, CachedImage> g_cache;
 std::unordered_map<uint32_t, std::string> g_decoding;   // image -> its key, from a missed decode to its upload
 std::unordered_map<std::string, CachedImage> g_pending; // uploaded, waiting for the texture packer's copy
 std::set<std::string> g_onDisk;                     // keys with a file in imagecache/ (listed at the first decode)
+std::set<std::string> g_seen;                       // small images decoded once (FIRST_LOAD_MIN)
 bool g_diskListed = false;
 int g_check = -1;
 uint64_t g_checked = 0, g_differ = 0;
@@ -345,6 +350,10 @@ extern "C" int hle_image_upload(X86* c) {
     if (img.fmt != FORMAT_RGBA || !buf || buf >= g_mem_size || bytes > g_mem_size - buf || bytes > budget() * 4 ||
         !img.tw || !img.th)
         return 0;
+    if (bytes < FIRST_LOAD_MIN && !checking()) {
+        std::lock_guard<std::mutex> l(g_lock);
+        if (g_seen.insert(key).second) return 0;    // its first load: not copied (a second one is)
+    }
     if (checking()) {
         // this fresh decode against the cached copy (the memory's or the drive's)
         CachedImage had;

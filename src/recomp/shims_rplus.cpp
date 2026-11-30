@@ -818,3 +818,101 @@ extern "C" int hle_menu_text_draw(X86* c) {
     c->r[4] += 40;                                       // its return address and nine arguments
     return 1;
 }
+
+// The quad transforms of every sprite layer's render (F_409cb0's calls; ~1,400 each a frame in console boot 46's Hush
+// fight, ~700 in Dross's largest room): a quad's four corners (this ecx: x, y pairs) scaled (F_a10950, the origin and
+// the scale on the stack, ret 8; skipped at 1, 1) or rotated (F_a10760, the origin on the stack and the angle in xmm2,
+// ret 4; skipped at 0, by cos and sin as the game's float wrappers F_41d540/F_41d520 compute them: the double's cos,
+// rounded) about the origin. The same float operations in the same order give the same bits (no contraction: the
+// console builds with -ffp-contract=off). Both return the quad. ISAAC360_SPRITE_HOOKS=0 runs the game's code.
+namespace {
+// ISAAC360_SPRITE_HOOK_CHECK=1: each quad transform also runs the game's code (the hook stands aside for it) and the
+// corners are compared bit for bit with the host's; the differences are logged (the first 20) and counted
+const bool g_quadCheck = getenv("ISAAC360_SPRITE_HOOK_CHECK") && atoi(getenv("ISAAC360_SPRITE_HOOK_CHECK")) != 0;
+bool g_quadInCheck = false;
+uint64_t g_quadChecked = 0, g_quadDiffer = 0;
+
+// the game's own transform (args below the caller's stack), then its corners against the host's (out)
+void quad_check(X86* c, const char* what, uint32_t fn, uint32_t q, uint32_t esp, const uint32_t* args, int nargs,
+                const float* out) {
+    c->r[4] = esp - 64;
+    c->r[1] = q;
+    g_quadInCheck = true;
+    guest_call(c, fn, nargs, args, true);
+    g_quadInCheck = false;
+    ++g_quadChecked;
+    for (int i = 0; i < 8; ++i) {
+        uint32_t want;
+        memcpy(&want, &out[i], 4);
+        if (RD32(q + 4 * i) != want) {
+            if (++g_quadDiffer <= 20)
+                recomp_log("sprite hook check: %s corner value %d: the game's %08x, the host's %08x", what, i,
+                           RD32(q + 4 * i), want);
+            break;
+        }
+    }
+    if ((g_quadChecked & (g_quadChecked - 1)) == 0 && g_quadChecked >= 1024)
+        recomp_log("sprite hook check: %llu quad transforms compared, %llu differ", (unsigned long long)g_quadChecked,
+                   (unsigned long long)g_quadDiffer);
+}
+}  // namespace
+
+extern "C" int hle_quad_scale(X86* c) {
+    if (!g_spriteHooks || g_quadInCheck) return 0;
+    const uint32_t q = c->r[1], esp = c->r[4], origin = RD32(esp + 4), scale = RD32(esp + 8);
+    if ((origin + 8 > q && origin < q + 32) || (scale + 8 > q && scale < q + 32)) return 0;   // read after the writes
+    float out[8];
+    for (int i = 0; i < 8; ++i) out[i] = RDF(q + 4 * i);
+    const float sx = RDF(scale), sy = RDF(scale + 4);
+    if (!(sx == 1.0f && sy == 1.0f)) {                   // NaN computes, as the game's ucomiss/jp
+        const float ox = RDF(origin), oy = RDF(origin + 4), nx = -ox, ny = -oy;
+        for (int i = 0; i < 8; i += 2) {
+            float x = nx + out[i], y = ny + out[i + 1];
+            x = x * sx;
+            y = y * sy;
+            out[i] = x + ox;
+            out[i + 1] = y + oy;
+        }
+    }
+    if (g_quadCheck) {
+        const uint32_t args[2] = {origin, scale};
+        quad_check(c, "scale", 0xa10950, q, esp, args, 2, out);
+    } else {
+        for (int i = 0; i < 8; ++i) WRF(q + 4 * i, out[i]);
+    }
+    c->r[0] = q;
+    c->r[1] = q;
+    c->r[2] = scale;
+    c->r[4] = esp + 12;
+    return 1;
+}
+
+extern "C" int hle_quad_rotate(X86* c) {
+    if (!g_spriteHooks || g_quadInCheck) return 0;
+    const uint32_t q = c->r[1], esp = c->r[4], origin = RD32(esp + 4);
+    if (origin + 8 > q && origin < q + 32) return 0;     // the game reads the origin after its writes
+    float out[8];
+    for (int i = 0; i < 8; ++i) out[i] = RDF(q + 4 * i);
+    const float angle = c->x[2].f[X32(0)];
+    if (!(angle == 0.0f)) {
+        const float co = (float)cos((double)angle), si = (float)sin((double)angle);
+        const float ox = RDF(origin), oy = RDF(origin + 4), nx = -ox, ny = -oy;
+        for (int i = 0; i < 8; i += 2) {
+            const float x = nx + out[i], y = ny + out[i + 1];
+            const float xc = x * co, ys = y * si, yc = y * co, xs = x * si;
+            const float rx = xc - ys, ry = yc + xs;
+            out[i] = rx + ox;
+            out[i + 1] = ry + oy;
+        }
+    }
+    if (g_quadCheck) {
+        const uint32_t args[1] = {origin};
+        quad_check(c, "rotate", 0xa10760, q, esp, args, 1, out);
+    } else {
+        for (int i = 0; i < 8; ++i) WRF(q + 4 * i, out[i]);
+    }
+    c->r[0] = q;
+    c->r[1] = q;
+    c->r[4] = esp + 8;
+    return 1;
+}

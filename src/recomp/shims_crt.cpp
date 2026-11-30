@@ -296,6 +296,8 @@ uint32_t vsprintf_common(X86* c, uint32_t buf, uint32_t count, uint32_t fmt, uin
     // an audit script's marks (Lua "audit: <what>"): the frames since the last one get their line (shims_gl.cpp)
     size_t mark = s.find("Lua Debug: audit: ");
     if (mark != std::string::npos) gl_audit_mark(s.c_str() + mark + 18);
+    size_t shotAt = s.find("Lua Debug: shot: ");
+    if (shotAt != std::string::npos) gl_shot_named(s.c_str() + shotAt + 17);
     size_t probe = s.find("Lua Debug: looks: probe ");
     if (probe != std::string::npos) looks_probe(s.c_str() + probe + 24);
     // a test script's pad presses (Lua "isaac360 pad: <steps>", shims_input.cpp): the way out to the menu and back
@@ -1044,20 +1046,121 @@ extern "C" int hle_game_delete(X86* c) {
 // are 24 bytes from this+0x34 to this+0x38, a name pointer first and a word that must be 1; the entry, or 0. The game
 // sets each draw's uniforms by name (Colorize, ColorOffset, TextureSize...): ~2,300 lookups a busy room's frame,
 // each comparing names a byte at a time in translated code.
-extern "C" int hle_uniform_find(X86* c) {
-    const uint32_t self = c->r[1], esp = c->r[4], name = RD32(esp + 4);
+namespace {
+uint32_t uniform_find(uint32_t self, uint32_t name) {
     const uint32_t begin = RD32(self + 0x34), end = RD32(self + 0x38);
     const int32_t n = (int32_t)(end - begin) / 24;
-    uint32_t found = 0;
-    if (name < g_mem_size)
-        for (int32_t i = 0; i < n; ++i) {
-            const uint32_t e = begin + 24u * (uint32_t)i, key = RD32(e);
-            if (key < g_mem_size && !strcmp((const char*)g_mem + key, (const char*)g_mem + name) && RD32(e + 4) == 1) {
-                found = e;
-                break;
-            }
-        }
-    c->r[0] = found;
+    if (name >= g_mem_size) return 0;
+    for (int32_t i = 0; i < n; ++i) {
+        const uint32_t e = begin + 24u * (uint32_t)i, key = RD32(e);
+        if (key < g_mem_size && !strcmp((const char*)g_mem + key, (const char*)g_mem + name) && RD32(e + 4) == 1)
+            return e;
+    }
+    return 0;
+}
+
+// a uniform value's bytes by its type (F_a14c00's table at 0xA14F10; 0: a type it reports as unknown)
+uint32_t uniform_value_size(uint32_t type) {
+    switch (type) {
+    case 8: case 12: case 16: return 4;
+    case 9: case 13: case 17: return 8;
+    case 10: case 14: case 18: return 12;
+    case 11: case 15: case 19: case 20: return 16;
+    case 21: case 23: return 24;
+    case 22: case 26: return 32;
+    case 24: return 36;
+    case 25: case 27: return 48;
+    case 28: return 64;
+    default: return 0;
+    }
+}
+}  // namespace
+
+extern "C" int hle_uniform_find(X86* c) {
+    const uint32_t self = c->r[1], esp = c->r[4], name = RD32(esp + 4);
+    c->r[0] = uniform_find(self, name);
     c->r[4] = esp + 12;
+    return 1;
+}
+
+// A shader's uniform set (F_a14c00, this ecx, the name, the value's type, a pointer to the value, a word; ret 0x10):
+// ~550 calls a frame in a plain room, ~1,800 in Dross's largest and ~3,500 in Hush's fight (PC counts, console boot
+// 46's slow rooms), each a translated function with an exception frame around the lookup. Each uniform keeps the
+// values set since the last draw (a vector of copies at the entry's +0xC); a value equal to the last one is dropped,
+// a new one is copied (F_a0f4e0, the game's allocator) and pushed, and the program's index vector (this+0x40) is
+// rebuilt with each uniform's last index. Done here when the uniform exists, its type is known and both vectors have
+// room; otherwise the game's code (it creates the uniform, grows the vectors, logs an unknown type).
+namespace {
+// ISAAC360_SPRITE_HOOK_CHECK=1 (as the quad transforms, shims_rplus.cpp): the game's code runs, then its uniform's value
+// count, last value and the index vector are compared with what the host would have left
+const bool g_uniformCheck = getenv("ISAAC360_SPRITE_HOOK_CHECK") && atoi(getenv("ISAAC360_SPRITE_HOOK_CHECK")) != 0;
+bool g_uniformInCheck = false;
+uint64_t g_uniformChecked = 0, g_uniformDiffer = 0;
+
+void uniform_check(X86* c, uint32_t self, uint32_t esp, uint32_t entry, uint32_t value, uint32_t size, bool same) {
+    const uint32_t countBefore = (RD32(entry + 0x10) - RD32(entry + 0xc)) / 4;
+    const uint32_t args[4] = {RD32(esp + 4), RD32(esp + 8), RD32(esp + 12), RD32(esp + 16)};
+    c->r[4] = esp - 64;
+    c->r[1] = self;
+    g_uniformInCheck = true;
+    guest_call(c, 0xa14c00, 4, args, true);
+    g_uniformInCheck = false;
+    ++g_uniformChecked;
+    const uint32_t vb = RD32(entry + 0xc), ve = RD32(entry + 0x10), count = (ve - vb) / 4;
+    const char* wrong = 0;
+    if (count != countBefore + (same ? 0 : 1)) wrong = "the value count";
+    else if (!same && memcmp(g_mem + RD32(ve - 4), g_mem + value, size)) wrong = "the new value";
+    else if (!same) {
+        const uint32_t eb = RD32(self + 0x34), ib = RD32(self + 0x40);
+        const int32_t n = (int32_t)(RD32(self + 0x38) - eb) / 24;
+        if ((int32_t)((RD32(self + 0x44) - ib) / 4) != n) wrong = "the index vector's size";
+        for (int32_t i = 0; i < n && !wrong; ++i) {
+            const uint32_t e = eb + 24u * (uint32_t)i;
+            if (RD32(ib + 4u * (uint32_t)i) != (uint32_t)(((int32_t)(RD32(e + 0x10) - RD32(e + 0xc)) >> 2) - 1))
+                wrong = "an index";
+        }
+    }
+    if (wrong && ++g_uniformDiffer <= 20)
+        recomp_log("sprite hook check: SetUniform %s (%s value): %s differs", (const char*)g_mem + RD32(entry),
+                   same ? "an equal" : "a new", wrong);
+    if ((g_uniformChecked & (g_uniformChecked - 1)) == 0 && g_uniformChecked >= 1024)
+        recomp_log("sprite hook check: %llu uniform sets compared, %llu differ", (unsigned long long)g_uniformChecked,
+                   (unsigned long long)g_uniformDiffer);
+}
+}  // namespace
+
+extern "C" int hle_uniform_set(X86* c) {
+    if (!game_alloc_host() || g_uniformInCheck) return 0;
+    const uint32_t self = c->r[1], esp = c->r[4], name = RD32(esp + 4), type = RD32(esp + 8), value = RD32(esp + 12);
+    const uint32_t entry = uniform_find(self, name), size = uniform_value_size(type);
+    if (!entry || !size || value >= g_mem_size || size > g_mem_size - value) return 0;
+    const uint32_t vb = RD32(entry + 0xc), ve = RD32(entry + 0x10);
+    bool same = false;
+    if (vb != ve) {
+        const uint32_t last = RD32(ve - 4);
+        same = last < g_mem_size && size <= g_mem_size - last && !memcmp(g_mem + last, g_mem + value, size);
+    }
+    if (g_uniformCheck) {
+        uniform_check(c, self, esp, entry, value, size, same);
+        c->r[4] = esp + 20;
+        return 1;
+    }
+    if (!same) {
+        const uint32_t eb = RD32(self + 0x34), ib = RD32(self + 0x40);
+        const int32_t n = (int32_t)(RD32(self + 0x38) - eb) / 24;
+        if (ve == RD32(entry + 0x14) || n < 0 || (RD32(self + 0x48) - ib) / 4 < (uint32_t)n) return 0;
+        main_chores(c);
+        const uint32_t copy = game_alloc(c, size);
+        if (!copy) return 0;
+        memcpy(g_mem + copy, g_mem + value, size);
+        WR32(ve, copy);
+        WR32(entry + 0x10, ve + 4);
+        for (int32_t i = 0; i < n; ++i) {
+            const uint32_t e = eb + 24u * (uint32_t)i;
+            WR32(ib + 4u * (uint32_t)i, (uint32_t)(((int32_t)(RD32(e + 0x10) - RD32(e + 0xc)) >> 2) - 1));
+        }
+        WR32(self + 0x44, ib + 4u * (uint32_t)n);
+    }
+    c->r[4] = esp + 20;                             // the return address and four words
     return 1;
 }
