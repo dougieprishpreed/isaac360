@@ -45,6 +45,7 @@
 #include <io.h>
 #else
 #include <dirent.h>
+#include <malloc.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -160,7 +161,21 @@ bool pack_read(uint64_t offset, uint32_t length, uint8_t* out) {
     if (!g_packFile || _fseeki64(g_packFile, (long long)offset, SEEK_SET)) return false;
     return fread(out, 1, length, g_packFile) == length;
 #else
-    return g_packFd >= 0 && pread(g_packFd, out, length, (off_t)offset) == (ssize_t)length;
+    // In whole 16 KB blocks, as vfile.cpp's readers read the archives: an entry read from where it starts went at
+    // ~3.8 MB/s on the console (boot 60: 306 KB in 80 ms at every floor change, a font page's 2.7 MB in 722 ms, a
+    // title-screen hitch), aligned blocks at ~20 MB/s.
+    if (g_packFd < 0) return false;
+    enum { BLOCK = 16 << 10 };
+    const uint64_t first = offset & ~(uint64_t)(BLOCK - 1);
+    const uint64_t end = (offset + length + BLOCK - 1) & ~(uint64_t)(BLOCK - 1);
+    const size_t span = (size_t)(end - first), skip = (size_t)(offset - first);
+    uint8_t* buf = (uint8_t*)memalign(4096, span);
+    if (!buf) return pread(g_packFd, out, length, (off_t)offset) == (ssize_t)length;
+    const ssize_t got = pread(g_packFd, buf, span, (off_t)first);  // the last block may end past the file: short
+    const bool ok = got >= 0 && (size_t)got >= skip + length;
+    if (ok) memcpy(out, buf + skip, length);
+    free(buf);
+    return ok;
 #endif
 }
 

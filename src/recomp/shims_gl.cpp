@@ -690,7 +690,7 @@ struct LoadScreen {
     uint32_t counter;                               // the manager's frame counter the last frame drew with
     int shown;                                      // the picture on the screen
     Clock::time_point presented, lastChance;        // the last present's end, the last chore's clock read
-    uint32_t calls, chances, injected, stalls;
+    uint32_t calls, chances, injected, stalls, depthWaits;
     double longestGap;
 };
 LoadScreen g_load;
@@ -722,6 +722,11 @@ void load_frames_chore() {
     uint32_t k = (uint32_t)(ran * 0.06);            // display frames since the last present
     int want = s.picture[1] && ((s.counter + k) & 15) >= 8 ? 1 : 0;
     if (want == s.shown) return;
+    // not while a target's depth is in use: eDRAM would lose it (gl_vk.cpp g_depthLive); a later chance draws it
+    if (gl_vk_replay_waits()) {
+        ++s.depthWaits;
+        return;
+    }
     uint32_t to[2] = {s.picture[want], s.picture[want]};
     guest_lock_main_park();                         // a present may wait for the display: others may take locks
     bool ok = gl_vk_replay(s.picture, to, 2);
@@ -755,8 +760,9 @@ void load_frames_present() {
         const uint32_t owner = RD32(0xc72a20u);
         const uint32_t pick = owner && guest_span(owner, 0x180) ? RD32(owner + 0x17c) : 0;
         recomp_log("load frames: frame %u ran %.0f ms, the loading screen presented %u times in it (the main thread's "
-                   "chores read the clock %u times, at most %.1f ms apart); loading picture %u (field %u)", g_frames, ran,
-                   s.injected, s.chances, s.longestGap, pick % 56 + 1, pick);
+                   "chores read the clock %u times, at most %.1f ms apart; %u held while a target's depth was in use); "
+                   "loading picture %u (field %u)", g_frames, ran, s.injected, s.chances, s.longestGap, s.depthWaits,
+                   pick % 56 + 1, pick);
     }
     uint32_t m = replay || stall ? RD32(kManager) : 0;
     uint32_t a = m ? load_picture(m, 0) : 0;
@@ -772,7 +778,7 @@ void load_frames_present() {
     s.shown = gl_vk_last_frame_samples(s.picture[1]) ? 1 : gl_vk_last_frame_samples(a) ? 0 : -1;
     s.failed = !replay || s.shown < 0;              // a frame without the drawing (or not recorded yet) stays as it is
     s.presented = s.lastChance = now;
-    s.calls = s.chances = s.injected = s.stalls = 0;
+    s.calls = s.chances = s.injected = s.stalls = s.depthWaits = 0;
     s.longestGap = 0;
     if (!s.armed) guest_main_frames_chore(load_frames_chore);
     s.armed = true;

@@ -445,6 +445,24 @@ struct RecFrame {
     }
 };
 bool g_recOn = false, g_replaying = false;
+// Depth the game has drawn into since it last cleared it (its targets' depth image views). Only eDRAM holds a depth
+// image's contents on the console, and the loading screen's frame drawn again (gl_vk_replay) passes over all of eDRAM:
+// a game pass resumed after it loaded garbage depth, so the rest of what it drew failed the depth test GREATER where
+// that garbage was high. Console boots 47-60: a room's top wall missing after some Continues, the layer behind it
+// showing, when the loading screen was drawn again in the middle of the room's backdrop (boot 60's load traces: the
+// replay between two of its draws in the three broken Continues, after the backdrop in the eight good ones). The
+// game clears a target's depth as it finishes drawing it, so the replay waits for that (gl_vk_replay_waits).
+enum { DEPTH_LIVE_MAX = 8 };
+VkImageView g_depthLive[DEPTH_LIVE_MAX];
+int g_depthLiveCount = 0;
+void depth_live(VkImageView v, bool on) {
+    for (int i = 0; i < g_depthLiveCount; ++i)
+        if (g_depthLive[i] == v) {
+            if (!on) g_depthLive[i] = g_depthLive[--g_depthLiveCount];
+            return;
+        }
+    if (on && g_depthLiveCount < DEPTH_LIVE_MAX) g_depthLive[g_depthLiveCount++] = v;
+}
 RecFrame g_recNow, g_recLast;                   // the frame being drawn, the last whole one
 std::vector<uint32_t> g_recKept;                // deleted by the game, named by g_recLast (release_kept)
 // ISAAC360_GL_STATS: per program, the z its vertices span and the states it draws with (build/recomp/gl_stats.txt)
@@ -3513,6 +3531,7 @@ void emit_draw(Program& p, VkPrimitiveTopology topo, int count, uint32_t nverts,
     }
     vkCmdDrawIndexed(cmd, (uint32_t)count, 1, 0, 0, 0);
     ++g_passDraws;
+    if (!replayed && k.depthWrite) depth_live(g_passKey.depth, true);
     if (p.desc && p.desc - GLVK_PROGRAMS < 64) g_effectMask |= 1ull << (p.desc - GLVK_PROGRAMS);
     if (g_gpuTraceSlot == g_frame) {
         char where[64];
@@ -3648,6 +3667,7 @@ void clear(uint32_t mask) {
     if (depth && g_passKey.depth) {
         g_passClear.depth = true;
         g_passClear.z = g_clearDepth;
+        if (!g_replaying) depth_live(g_passKey.depth, false);
     }
 }
 
@@ -4948,6 +4968,7 @@ static void present_frame(bool injected) {
 
 void gl_vk_present() {
     if (!g_ready) return;
+    g_depthLiveCount = 0;                           // the frame's targets are done
     if (g_recOn) {                                  // the frame's record is whole: the one drawn again from now on
         std::swap(g_recNow, g_recLast);
         g_recNow.reset();
@@ -5054,6 +5075,9 @@ void replay_state(const RecCmd& c, const uint32_t* from, const uint32_t* to, int
     }
 }
 }  // namespace
+
+// the loading screen's frame is not to be drawn again yet: a target's depth is in use (g_depthLive)
+bool gl_vk_replay_waits() { return g_depthLiveCount > 0; }
 
 bool gl_vk_replay(const uint32_t* from, const uint32_t* to, int n) {
     RecFrame& r = g_recLast;
