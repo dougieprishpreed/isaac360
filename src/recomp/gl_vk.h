@@ -59,6 +59,10 @@ void gl_vk_work(GlVkWork* w);
 // file key, whose packed copy (lz.h) is packed: RGBA rows, or one byte a texel with alpha (Texture::alpha); filled:
 // buf holds them too (false: a cached load left it unwritten, for the texture to take the packed copy or the file's
 // earlier image). buf 0 clears it.
+// the serial mode (gl_vk.cpp g_serial): each GPU command written to isaac360_serial.log and waited for; and a line of the
+// game's own (its log, a script's prints) to that file while it is on
+void gl_vk_serial(bool on);
+void gl_vk_serial_note(const char* line);
 void gl_vk_next_pixels(uint32_t buf, uint32_t bytes, const std::string& key,
                        const std::shared_ptr<const std::vector<uint8_t> >& packed, bool filled, bool alpha = false);
 double gl_vk_gpu_max_reset();       // the longest frame of GPU work since the last call

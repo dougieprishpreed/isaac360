@@ -29,6 +29,11 @@
 #include <string.h>
 #include <thread>
 #include <vector>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "gl_shaders.inc"
 
@@ -458,7 +463,36 @@ bool load_tracing() {
     if (g_loadTraceLeft < 0) g_loadTraceLeft = getenv("ISAAC360_TRACE_LOADS") ? atoi(getenv("ISAAC360_TRACE_LOADS")) : 0;
     return g_loadTraceLeft > 0;
 }
-bool tracing() { return traced_frame() || (load_tracing() && !g_replaying); }
+// The serial mode (a test script's Lua "isaac360 serial: on" / "off", shims_crt.cpp): each pass, clear, draw, upload
+// and image made is written to isaac360_serial.log and flushed to the drive before it goes to the GPU, and the GPU is
+// waited for after each, so a freeze leaves its last command (or the game's last log line) on the drive. Console boots
+// 57 and 58 froze for good at one floor change, every thread with them (Xenos holds the memory controller: a hung GPU
+// stops the CPUs' memory too), with nothing logged. Slow: for the moments around such a freeze only.
+bool g_serial = false;
+FILE* g_serialFile = 0;
+void serial_line(const char* s) {
+    if (!g_serialFile) {
+        g_serialFile = fopen((recomp_out_dir() + "/isaac360_serial.log").c_str(), "w");
+        if (!g_serialFile) return;
+    }
+    fputs(s, g_serialFile);
+    fputc('\n', g_serialFile);
+    fflush(g_serialFile);
+#if defined(_WIN32)
+    _commit(_fileno(g_serialFile));
+#else
+    fsync(fileno(g_serialFile));
+#endif
+}
+void flush_wait();
+// after a command in the serial mode: the GPU has done it before the next line
+void serial_point(const char* what) {
+    (void)what;                                     // the next line says this one's command finished
+    if (!g_serial || g_replaying) return;
+    flush_wait();
+}
+
+bool tracing() { return traced_frame() || (load_tracing() && !g_replaying) || (g_serial && !g_replaying); }
 // a trace line: to the log for a traced frame, else kept for the load trace
 void trace_out(const char* fmt, ...) {
     char buf[480];
@@ -466,6 +500,7 @@ void trace_out(const char* fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    if (g_serial && !g_replaying) serial_line(buf);
     if (traced_frame()) recomp_log("%s", buf);
     else if (load_tracing() && g_loadTrace.size() < LOAD_TRACE_LINES) g_loadTrace.push_back(buf);
 }
@@ -474,7 +509,11 @@ void load_trace_frame_end(double frameMs) {
     const bool replayed = g_loadTraceReplayed;
     g_loadTraceReplayed = false;
     if (!load_tracing() || g_loadTrace.empty()) return;
-    if (frameMs >= LOAD_TRACE_MS && replayed) {
+    // ISAAC360_TRACE_LOADS_MS=N (the PC's loads are quick) and ISAAC360_TRACE_LOADS_ALL=1 (loads that drew no loading
+    // screen too: a floor change by the debug console's stage command, console boots 57-58's freeze)
+    static const double minMs = getenv("ISAAC360_TRACE_LOADS_MS") ? atof(getenv("ISAAC360_TRACE_LOADS_MS")) : LOAD_TRACE_MS;
+    static const bool all = getenv("ISAAC360_TRACE_LOADS_ALL") != 0;
+    if (frameMs >= minMs && (replayed || all)) {
         --g_loadTraceLeft;
         recomp_log("load trace: frame %u ran %.0f ms, %u lines follow", gl_frame_count(), frameMs,
                    (unsigned)g_loadTrace.size());
@@ -1092,6 +1131,13 @@ void upload_rgba(Image& im, int x, int y, int w, int h, const uint8_t* rgba, boo
         memset(&g, 0, sizeof(g));
         g.buffer = big;
         f.garbage.push_back(g);
+    }
+    if (g_serial && !g_replaying) {
+        char b[96];
+        snprintf(b, sizeof(b), "trace: upload %dx%d at %d,%d (%d bytes a texel)%s", w, h, x, y, texelBytes,
+                 banded ? " in bands" : "");
+        serial_line(b);
+        serial_point("upload");
     }
 }
 
@@ -3129,6 +3175,7 @@ void draw(uint32_t mode, int count, uint32_t indexType, uint32_t indices, int fi
     }
     if (g_recOn && !g_replaying) record_draw(p, topo, count, nverts, wide, plain, bloom);
     emit_draw(p, topo, count, nverts, wide, plain, bloom, lo, false);
+    serial_point("draw");
 }
 
 // a draw's commands, its vertices and indices in the rings at the frame's offsets (replayed: a recorded draw's, whose
@@ -3416,6 +3463,7 @@ void clear(uint32_t mask) {
     r.rect.extent.height = (uint32_t)g_passH;
     r.layerCount = 1;
     vkCmdClearAttachments(g_frames[g_frame].cmd, n, att, 1, &r);
+    serial_point("clear");
     if (color) {
         g_passClear.color = true;
         memcpy(g_passClear.rgba, g_clearColor, sizeof(g_clearColor));
@@ -4389,6 +4437,14 @@ double gl_vk_gpu_max_reset() {
     return m;
 }
 void gl_vk_gpu_trace_next() { g_gpuTraceNext = g_queries != VK_NULL_HANDLE; }
+void gl_vk_serial(bool on) {
+    if (on == g_serial) return;
+    serial_line(on ? "serial: on (each GPU command written, then waited for)" : "serial: off");
+    g_serial = on;
+}
+void gl_vk_serial_note(const char* line) {
+    if (g_serial) serial_line(line);
+}
 uint64_t gl_vk_packed_bytes() { return g_packedBytes; }
 // the packed bytes' parts: compressed pixels (textures' and the reload pool's), raw pixels kept for first draws,
 // raw pixels the packer has yet to compress; and the reload pool's images

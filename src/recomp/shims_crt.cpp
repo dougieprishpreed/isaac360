@@ -305,6 +305,10 @@ uint32_t vsprintf_common(X86* c, uint32_t buf, uint32_t count, uint32_t fmt, uin
     size_t padAt = s.find("Lua Debug: isaac360 pad: ");
     if (padAt != std::string::npos) shims_pad_macro(s.c_str() + padAt + 25);
     if (s.find("Lua Debug: count: on") != std::string::npos) recomp_count_mark(true, count_line);
+    // a test script's serial mode (gl_vk.cpp): each GPU command and each line of the game's log to the drive at once
+    if (s.find("Lua Debug: isaac360 serial: on") != std::string::npos) gl_vk_serial(true);
+    if (s.find("Lua Debug: isaac360 serial: off") != std::string::npos) gl_vk_serial(false);
+    gl_vk_serial_note(s.c_str());
     if (s.find("Lua Debug: count: off") != std::string::npos) recomp_count_mark(false, count_line);
     if (buf && count) guest_write_str(buf, s, count);
     return (uint32_t)s.size();

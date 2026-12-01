@@ -196,6 +196,8 @@ void hle_image_trim_low();                 // the console short of memory: the i
 bool hle_image_in_pack(const std::string& key);
 bool hle_image_pack_bytes(const std::string& key, std::vector<uint8_t>& out, bool* alpha);
 uint64_t hle_image_pack_rereads();
+void gl_vk_serial(bool on);                 // gl_vk.cpp: the serial mode (a test script's "isaac360 serial: on")
+void gl_vk_serial_note(const char* line);
 bool hle_image_lock_free();                // the image cache's lock not taken (the stall report)
 bool gl_vk_pack_lock_free();               // gl_vk.cpp: the texture packer's lock not taken (the stall report)
 bool recomp_is_main_cpu(X86* c);           // the game's main thread (the first guest thread)
