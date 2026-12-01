@@ -103,7 +103,9 @@ void guest_lock_revoke_slow(GuestLock& l, uint32_t me) {
             g_mainState.store(1, std::memory_order_release);
             break;
         }
-        if (spins > 200) std::this_thread::yield();
+        // a yield lets only threads of the asker's priority run: past that, a sleep, so a holder of any runs
+        if (spins > 2000) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        else if (spins > 200) std::this_thread::yield();
     }
     // a main thread that neither locks nor waits for long (a spin on guest memory) would hold the asker here
     uint32_t ms = (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();

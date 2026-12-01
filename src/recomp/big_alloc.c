@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include <xsdk/kernel.h>
+#include <xsdk/thread.h>
 
 void* __real_malloc(size_t n);
 void __real_free(void* p);
@@ -48,13 +49,35 @@ static volatile size_t g_bytes;
 
 static unsigned slot_of(const void* p) { return (unsigned)(((uintptr_t)p >> 16) * 2654435761u) & (SLOTS - 1); }
 
-static void lock(void) {
-    while (__sync_lock_test_and_set(&g_lock, 1))
-        while (g_lock) {
-        }
+/* isaac360: a spin that waits long sleeps 1 ms, so a holder of any priority runs. A pure spin froze the console
+   (boot 57: nothing logged, no stall report, the watchdog's end never came; boot 45 likewise): a thread that takes
+   the lock and is preempted on its hardware thread by a higher-priority one (xsdk's audio feeder runs raised) that
+   then spins for it never runs again, nor does anything waiting on what it holds (xsdk's log lock among them). */
+static void spin_wait(volatile int* l) {
+    unsigned spins = 0;
+    while (__sync_lock_test_and_set(l, 1))
+        while (*l)
+            if (++spins >= 256) {
+                spins = 0;
+                xsdk_thread_sleep(1);
+            }
 }
 
-static void unlock(void) { __sync_lock_release(&g_lock); }
+/* the holder's hardware thread, for the stall report (-1: free) */
+static volatile int g_lockHw = -1;
+
+static void lock(void) {
+    spin_wait(&g_lock);
+    g_lockHw = (int)xsdk_thread_hardware_thread();
+}
+
+static void unlock(void) {
+    g_lockHw = -1;
+    __sync_lock_release(&g_lock);
+}
+
+/* the stall report: the big blocks' lock, free or the hardware thread that holds it */
+int spire_big_lock_holder(void) { return g_lock ? g_lockHw : -2; }
 
 static void* pages(size_t n) {
     void* p = NULL;
@@ -160,11 +183,7 @@ static struct Block* g_blocks;
 static volatile int g_siteLock, g_recording, g_tracking;  /* new blocks; frees */
 static uint32_t g_blockCount, g_dropped, g_siteCount;
 
-static void site_lock(void) {
-    while (__sync_lock_test_and_set(&g_siteLock, 1))
-        while (g_siteLock) {
-        }
-}
+static void site_lock(void) { spin_wait(&g_siteLock); }
 
 static void site_unlock(void) { __sync_lock_release(&g_siteLock); }
 

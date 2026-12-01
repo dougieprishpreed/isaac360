@@ -53,6 +53,8 @@ extern int (*g_hostReserveTake)();
 extern uint32_t (*g_hostReserveUses)();
 void gl_note_free_memory(uint32_t bytes);           // shims_gl.cpp
 extern "C" size_t spire_big_bytes(void);            // src/recomp/big_alloc.c
+extern "C" int spire_big_lock_holder(void);         // big_alloc.c: -2 free, else the holder's hardware thread
+bool x86_lock_held(void);                            // runtime.cpp: the guest atomics' spin lock
 extern "C" void spire_big_fallbacks(size_t* count, size_t* bytes);
 extern "C" size_t spire_sbrk_reserved(void);         // big_alloc.c: newlib's heap's address space (its sbrk)
 extern "C" void spire_alloc_sites_start(void);       // big_alloc.c: ISAAC360_ALLOC_SITES=1
@@ -316,8 +318,9 @@ int g_stallReports = 0;
 char g_stallLines[kStallLines][512];                     // a report's thread lines, for isaac360.log after
 int g_stallLineCount = 0;
 
+// the stall file first: xsdk's log takes its lock (a critical section held across the line's format and write), and
+// a thread stuck holding it (console boot 57) kept every report, and the title's end, from the drive
 void StallWrite(const char* line) {
-    xsdk_log_write("%s", line);
     if (g_stallFd < 0) {
         g_stallFd = open("isaac360_stall.log", O_WRONLY | O_CREAT | O_TRUNC, 0666);
         if (g_stallFd >= 0) {
@@ -388,6 +391,10 @@ void StallReport(int still, uint32_t frame, int quit) {
     char locks[400];
     recomp_lock_states(locks, sizeof(locks));
     StallLine("  locks: %s", locks);
+    const int bigHolder = spire_big_lock_holder();
+    StallLine("  spin locks: the big blocks' %s (hardware thread %d), the guest atomics' %s", bigHolder == -2 ? "free" : "held",
+              bigHolder, x86_lock_held() ? "held" : "free");
+    StallSync();
     StallLine("  the C heap: asked for a block...");
     StallSync();
     void* volatile probe = malloc(64);               // volatile: GCC drops a malloc whose block nothing uses
@@ -428,13 +435,23 @@ void AskReport(int still, uint32_t frame, int quit) {
     g_reportAsk.fetch_add(1);
 }
 
-// the title ends once the reporter has flushed the logs, or after 3 s
+// the title ends once the reporter has flushed the logs, or after 3 s. A report that never reached the drive means the
+// drive is stuck: xsdk's _exit writes its log line and closes the log before handing the title back, and blocked
+// there (console boot 57 froze silently in a floor's load, no stall report written, the watchdog's end never came;
+// boot 45 likewise). Then the title goes back to the dashboard as the fault handler does, with no drive write.
 [[noreturn]] void EndTitle(int still, uint32_t frame, int quit, int code) {
     AskReport(still, frame, quit);
     const uint32_t asked = g_reportAsk.load();
     for (int i = 0; i < 60 && g_reportDone.load() != asked; ++i) {
         timespec wait = {0, 50000000};
         nanosleep(&wait, 0);
+    }
+    if (g_reportDone.load() != asked) {
+        XamLoaderTerminateTitle();
+        for (;;) {
+            timespec wait = {1, 0};
+            nanosleep(&wait, 0);
+        }
     }
     _exit(code);
 }

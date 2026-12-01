@@ -2050,12 +2050,24 @@ void x86_import(X86* c, uint32_t slot) {
 
 // guest atomics (translate.py wraps every lock-prefixed instruction): one spin lock, acquire/release ordered,
 // so they are atomic with each other and order memory around them as x86's locked instructions do
+// A spin that waits long sleeps 1 ms, so a holder of any priority runs: a pure spin can hold a higher-priority
+// thread on a holder's hardware thread for ever (priority inversion; big_alloc.c's lock, console boot 57's freeze).
 static std::atomic_flag g_guestLock = ATOMIC_FLAG_INIT;
 void x86_lock(void) {
-    while (g_guestLock.test_and_set(std::memory_order_seq_cst)) {
-    }
+    unsigned spins = 0;
+    while (g_guestLock.test_and_set(std::memory_order_seq_cst))
+        if (++spins >= 1024) {
+            spins = 0;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
 }
 void x86_unlock(void) { g_guestLock.clear(std::memory_order_seq_cst); }
+// the stall report: the guest atomics' lock held (test and clear would take it: a peek is enough here)
+bool x86_lock_held(void) {
+    if (g_guestLock.test_and_set(std::memory_order_acquire)) return true;
+    g_guestLock.clear(std::memory_order_release);
+    return false;
+}
 
 void x86_cpuid(X86* c) {
     // a Pentium 4-class CPU: SSE and SSE2 only, so library code never takes its SSSE3/SSE4/AVX paths
