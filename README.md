@@ -1,6 +1,6 @@
-﻿# The Binding of Isaac Rebirth Complete Edition for Xbox 360
+﻿# The Binding of Isaac Rebirth for the Xbox 360
 
-`isaac360` lets you play **The Binding of Isaac Rebirth Complete Edition** on an **Xbox 360**. It runs the game's own program recompiled for the console's PowerPC CPU.
+`isaac360` lets you play **The Binding of Isaac Rebirth** on an **Xbox 360**. It runs the game's own program recompiled for the console's PowerPC CPU.
 
 Nothing from the game is included here. You build the console files from your own Windows Steam copy of the game.
 
