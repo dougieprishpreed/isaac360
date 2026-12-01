@@ -232,6 +232,10 @@ void gl_make_current() {
 static void write_bmp(const std::string& path, const std::vector<uint8_t>& px, int w, int h) {
     FILE* f = fopen(path.c_str(), "wb");
     if (!f) return;
+    // the drive's requests in 256 KB, not newlib's 1 KB: a 2 MB picture held the drive ~1 s on the console, and the game
+    // thread's file opens behind it (console boot 61: the targeted test's boss-room pictures, a 2.5 s present and a
+    // 0.5 s spawn after it, each Continue)
+    setvbuf(f, 0, _IOFBF, 256 << 10);
     uint8_t hdr[54];
     memset(hdr, 0, sizeof(hdr));
     uint32_t size = 54 + (uint32_t)px.size();
@@ -334,7 +338,7 @@ void gl_vk_shot(uint32_t frame) {
         // console boots 47-55 lost a room's top wall after some Continues)
         static const bool rooms = getenv("ISAAC360_SHOT_TARGETS") && !strcmp(getenv("ISAAC360_SHOT_TARGETS"), "rooms");
         if (rooms) {
-            std::vector<uint32_t> names = gl_vk_targets();
+            std::vector<uint32_t> names = gl_vk_targets(1024, 512);
             for (size_t i = 0; i < names.size(); ++i) {
                 std::vector<uint8_t> tp;
                 int tw = 0, th = 0;

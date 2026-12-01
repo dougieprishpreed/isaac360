@@ -82,7 +82,7 @@ void gl_vk_wait_idle();              // the GPU done with everything submitted (
 // the default framebuffer as BGRA rows, bottom row first (screenshots)
 bool gl_vk_read_frame(std::vector<uint8_t>& bgra, int& w, int& h);
 const char* gl_vk_take_effect_shot();    // ISAAC360_EFFECT_SHOTS: the effect whose picture is due, once (else null)
-std::vector<uint32_t> gl_vk_targets();     // the textures the game renders to
+std::vector<uint32_t> gl_vk_targets(int w = 0, int h = 0);   // the textures the game renders to (of that size)
 bool gl_vk_read_texture(uint32_t name, std::vector<uint8_t>& bgra, int& w, int& h);
 void gl_vk_frame_counts(char* buf, size_t size);   // the last frame's passes and draws (frame lines)
 

@@ -463,6 +463,41 @@ void depth_live(VkImageView v, bool on) {
         }
     if (on && g_depthLiveCount < DEPTH_LIVE_MAX) g_depthLive[g_depthLiveCount++] = v;
 }
+// Depth images whose contents are a clear's value, nothing drawn into them since: a pass that would load one clears it
+// to that value instead, which is the same, and needs nothing eDRAM held. Console boot 61: the loading screen's frame
+// drawn again just after the game cleared a new backdrop target, before its first draw, and the pass after it loaded
+// garbage depth for that cleared one (the Gehenna Continue that lost its top wall in boots 60 and 61 alike).
+struct DepthCleared {
+    VkImageView view;
+    float z;
+};
+enum { DEPTH_CLEARED_MAX = 16 };
+DepthCleared g_depthCleared[DEPTH_CLEARED_MAX];
+int g_depthClearedCount = 0;
+void depth_cleared(VkImageView v, bool on, float z) {
+    for (int i = 0; i < g_depthClearedCount; ++i)
+        if (g_depthCleared[i].view == v) {
+            if (on) g_depthCleared[i].z = z;
+            else g_depthCleared[i] = g_depthCleared[--g_depthClearedCount];
+            return;
+        }
+    if (!on) return;
+    if (g_depthClearedCount == DEPTH_CLEARED_MAX) {        // the oldest goes: it is loaded as before
+        memmove(&g_depthCleared[0], &g_depthCleared[1], sizeof(g_depthCleared[0]) * (DEPTH_CLEARED_MAX - 1));
+        --g_depthClearedCount;
+    }
+    g_depthCleared[g_depthClearedCount].view = v;
+    g_depthCleared[g_depthClearedCount].z = z;
+    ++g_depthClearedCount;
+}
+bool depth_cleared_value(VkImageView v, float* z) {
+    for (int i = 0; i < g_depthClearedCount; ++i)
+        if (g_depthCleared[i].view == v) {
+            *z = g_depthCleared[i].z;
+            return true;
+        }
+    return false;
+}
 RecFrame g_recNow, g_recLast;                   // the frame being drawn, the last whole one
 std::vector<uint32_t> g_recKept;                // deleted by the game, named by g_recLast (release_kept)
 // ISAAC360_GL_STATS: per program, the z its vertices span and the states it draws with (build/recomp/gl_stats.txt)
@@ -1441,7 +1476,10 @@ bool ensure_pass(bool clearsColor, bool clearsDepth) {
         if (g_recNow.targets.insert(target).second && !clearsColor) g_recNow.whole = false;
     }
     bool hasDepth = t.depth != 0;
-    VkRenderPass pass = render_pass(!clearsColor, !(clearsDepth && hasDepth), hasDepth, false);
+    float reclearZ = 0.0f;
+    static const bool reclearOn = !getenv("ISAAC360_DEPTH_RECLEAR") || atoi(getenv("ISAAC360_DEPTH_RECLEAR")) != 0;
+    const bool reclear = reclearOn && hasDepth && !clearsDepth && !g_replaying && depth_cleared_value(key.depth, &reclearZ);
+    VkRenderPass pass = render_pass(!clearsColor, !((clearsDepth || reclear) && hasDepth), hasDepth, false);
     VkFramebuffer fb;
     std::map<PassKey, VkFramebuffer>::iterator it = g_framebuffers.find(key);
     if (it != g_framebuffers.end()) {
@@ -1478,10 +1516,25 @@ bool ensure_pass(bool clearsColor, bool clearsDepth) {
     ++g_counts.passes;
     if (tracing())
         trace_out("trace: pass fbo %u, colour %dx%d (%s), depth %s (%s), area %dx%d", g_fbo, t.color->w, t.color->h,
-                   clearsColor ? "cleared" : "loaded", t.depth ? "yes" : "none", clearsDepth ? "cleared" : "loaded", aw, ah);
+                   clearsColor ? "cleared" : "loaded", t.depth ? "yes" : "none",
+                   clearsDepth ? "cleared" : reclear ? "cleared again to its last clear's value" : "loaded", aw, ah);
     g_passW = aw;
     g_passH = ah;
     g_boundPipe = VK_NULL_HANDLE;
+    if (reclear) {
+        VkClearAttachment att;
+        memset(&att, 0, sizeof(att));
+        att.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | (g_depthFormat == VK_FORMAT_D32_SFLOAT ? 0 : VK_IMAGE_ASPECT_STENCIL_BIT);
+        att.clearValue.depthStencil.depth = reclearZ;
+        VkClearRect r;
+        memset(&r, 0, sizeof(r));
+        r.rect.extent.width = (uint32_t)aw;
+        r.rect.extent.height = (uint32_t)ah;
+        r.layerCount = 1;
+        vkCmdClearAttachments(g_frames[g_frame].cmd, 1, &att, 1, &r);
+        g_passClear.depth = true;
+        g_passClear.z = reclearZ;
+    }
     return true;
 }
 
@@ -3531,7 +3584,10 @@ void emit_draw(Program& p, VkPrimitiveTopology topo, int count, uint32_t nverts,
     }
     vkCmdDrawIndexed(cmd, (uint32_t)count, 1, 0, 0, 0);
     ++g_passDraws;
-    if (!replayed && k.depthWrite) depth_live(g_passKey.depth, true);
+    if (k.depthWrite) {
+        if (!replayed && !g_replaying) depth_live(g_passKey.depth, true);
+        depth_cleared(g_passKey.depth, false, 0.0f);
+    }
     if (p.desc && p.desc - GLVK_PROGRAMS < 64) g_effectMask |= 1ull << (p.desc - GLVK_PROGRAMS);
     if (g_gpuTraceSlot == g_frame) {
         char where[64];
@@ -3667,7 +3723,9 @@ void clear(uint32_t mask) {
     if (depth && g_passKey.depth) {
         g_passClear.depth = true;
         g_passClear.z = g_clearDepth;
+        // the replay's clears are its frame's: what they leave is not the game's to rely on
         if (!g_replaying) depth_live(g_passKey.depth, false);
+        depth_cleared(g_passKey.depth, !g_replaying, g_clearDepth);
     }
 }
 
@@ -4778,10 +4836,13 @@ bool gl_vk_read_frame(std::vector<uint8_t>& bgra, int& w, int& h) {
     return g_defColor.image && read_bgra(g_defColor, bgra, w, h);
 }
 
-std::vector<uint32_t> gl_vk_targets() {
+// the textures the game renders to, of a size (0x0: any): each one read back costs the console ~110 ms for 2 MB
+// (tiled texels out of write-combined memory), so the shots read only those they keep
+std::vector<uint32_t> gl_vk_targets(int w, int h) {
     std::vector<uint32_t> names;
     for (std::map<uint32_t, Texture>::iterator it = g_textures.begin(); it != g_textures.end(); ++it)
-        if (it->second.target && it->second.img.image) names.push_back(it->first);
+        if (it->second.target && it->second.img.image && (!w || (it->second.img.w == w && it->second.img.h == h)))
+            names.push_back(it->first);
     return names;
 }
 
