@@ -1,0 +1,31 @@
+// imgpack.dll's version resource: a library that says what it is (tools/convert/build_imgpack.cmd)
+#include <winver.h>
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1, 2, 0, 0
+PRODUCTVERSION 1, 2, 0, 0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DLL
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "isaac360"
+            VALUE "FileDescription", "360convert's image decoder: prepares your game's images for the isaac360 Xbox 360 port"
+            VALUE "FileVersion", "1.2.0"
+            VALUE "InternalName", "imgpack"
+            VALUE "LegalCopyright", "isaac360 contributors"
+            VALUE "OriginalFilename", "imgpack.dll"
+            VALUE "ProductName", "360convert"
+            VALUE "ProductVersion", "1.2.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

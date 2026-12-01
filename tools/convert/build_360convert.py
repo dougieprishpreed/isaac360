@@ -7,12 +7,15 @@
                         python3XY.dll, python3.dll, the C runtime, the extension modules the converter uses, the
                         standard library compiled into python3XY.zip, python3XY._pth (its paths; no installed Python,
                         PYTHONPATH or user folder is looked at) and Python's LICENSE.txt
-      app/              360convert.py, image_pack.py, console_sfx.py, archives.py, stage_console.py, imgpack.dll
+      app/              360convert.py, image_pack.py, console_sfx.py, archives.py, stage_console.py, imgpack.dll and
+                        the C++ library it uses (msvcp140.dll, x64, Microsoft's redistributable copy from Visual Studio)
 
 Antivirus engines and browsers flagged every PyInstaller build of 360convert.exe (VirusTotal, Chrome): a new,
 unsigned program, whatever its bootloader. Now no program of ours is in the folder: python.exe, its DLLs and
-modules carry the Python Software Foundation's signature and the C runtime Microsoft's, files antivirus engines see
-everywhere; imgpack.dll (tools/convert/imgpack.cpp) is the one binary built here.
+modules carry the Python Software Foundation's signature and the C runtimes Microsoft's, files antivirus engines see
+everywhere; imgpack.dll (tools/convert/imgpack.cpp) is the one binary built here. With it the folder was still
+DeepInstinct's 1 of 57 on VirusTotal (without it 0 of 67), so it is built as Windows' own libraries are
+(build_imgpack.cmd: Microsoft's compiler, the shared C runtime, Control Flow Guard, a version resource).
 
     py -3.13 tools\\convert\\build_360convert.py      (tools\\convert\\build_360convert.cmd builds imgpack.dll first)
 """
@@ -33,6 +36,24 @@ APP = [os.path.join('tools', 'convert', '360convert.py'), os.path.join('tools', 
        os.path.join('tools', 'recomp', 'console_sfx.py'), os.path.join('tools', 'recomp', 'archives.py'),
        os.path.join('tools', 'stage_console.py')]
 IMGPACK = os.path.join(ROOT, 'build', 'convert', 'imgpack.dll')
+VS_REDIST = r'C:\Program Files (x86)\Microsoft Visual Studio\2022'
+
+
+def redist_msvcp():
+    """The newest x64 msvcp140.dll of Visual Studio's redistributable (signed by Microsoft, made to ship beside a
+    program): imgpack.dll's C++ library, which a PC may not have."""
+    found = []
+    for edition in os.listdir(VS_REDIST) if os.path.isdir(VS_REDIST) else []:
+        base = os.path.join(VS_REDIST, edition, 'VC', 'Redist', 'MSVC')
+        for version in os.listdir(base) if os.path.isdir(base) else []:
+            path = os.path.join(base, version, 'x64', 'Microsoft.VC143.CRT', 'msvcp140.dll')
+            if os.path.isfile(path):
+                found.append((tuple(int(x) for x in version.split('.') if x.isdigit()), path))
+    if not found:
+        raise SystemExit('build_360convert: no x64 msvcp140.dll in the VC\\Redist folder of Visual Studio 2022')
+    return max(found)[1]
+
+
 # Python's own files: the program, its DLLs, and the extension modules the converter's imports reach (ctypes for the
 # file dialog and imgpack.dll, _queue for the image pack's thread pool; hashlib's digests are built into the DLL)
 CORE = ['python.exe', TAG + '.dll', 'python3.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'LICENSE.txt']
@@ -90,6 +111,7 @@ def main():
     for rel in APP:
         shutil.copy2(os.path.join(ROOT, rel), app)
     shutil.copy2(IMGPACK, app)
+    shutil.copy2(redist_msvcp(), app)
     with open(os.path.join(OUT, '360convert.cmd'), 'w', newline='\r\n') as f:
         f.write('@echo off\n'
                 'rem 360convert: prepares your game files for the isaac360 Xbox 360 port. It runs app\\360convert.py on\n'
