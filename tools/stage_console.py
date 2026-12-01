@@ -28,7 +28,8 @@ staging without any removes that copy. --targeted-test also adds the line ISAAC3
 (each Continue's load frame's passes and draws in the log), which staging without it takes out, as it does the old
 ISAAC360_SHOT_TARGETS=rooms (the rooms' targets' pictures held a frame ~2.5 s on the console), ISAAC360_PROFILE=slow
 (it replaced the first line's room profiles with the slow frames' alone) and ISAAC360_ALLOC_SITES=1.
-Players get the same folder from tools/convert/360convert.py (360convert.exe) and their own default.xex.
+Players get the same folder from tools/convert/360convert.py (the 360convert folder's 360convert.cmd) and their own
+default.xex.
 
 Copy the output folder to the console's drive and start default.xex from the dashboard of a console that runs
 homebrew (such as with ABadAvatar). Never share the output: it is made from your copy of the game.

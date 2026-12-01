@@ -80,14 +80,14 @@ Copy your game folder (the one with `isaac-ng.exe`, `Lua5.3.3r.dll` and `resourc
 
 ## Preparing the game files
 
-The console reads your game files from the USB drive, in a folder made by `360convert.exe` (the `360convert` folder from the releases, or built with `cmd /c tools\convert\build_360convert.cmd` into `build\360convert\360convert`):
+The console reads your game files from the USB drive, in a folder made by 360convert (the `360convert` folder from the releases, or built with `cmd /c tools\convert\build_360convert.cmd` into `build\360convert\360convert`). It runs on the official Python from python.org, which it carries in its `python` folder, so there is nothing to install:
 
-1. Extract the `360convert` folder (`360convert.exe` stays beside its `_internal` folder) and run `360convert.exe` from there. It asks for `isaac-ng.exe` in your Steam game folder.
+1. Extract the `360convert` folder and run `360convert.cmd` in it (or drop `isaac-ng.exe` on it). It asks for `isaac-ng.exe` in your Steam game folder.
 2. It makes an `isaac360` folder beside itself, or uses the one already there. It copies the game files the console needs and converts the four archives that hold sound effects for the console's memory. It decodes every game image once into `game\images.i360pak`, so images load ready to use on the console. It also prepares the two runtime libraries (`Lua5.3.3r.dll` from the game and `msvcp140.dll` from Windows). This takes a few minutes.
 3. Copy your `default.xex` (and its `licenses` folder) into `isaac360`.
 4. Copy the `isaac360` folder to your Xbox 360's drive, for example as `E:\Apps\isaac360`, and start `default.xex`.
 
-The translation is made from the `msvcp140.dll` of the PC that built `default.xex`, and the console needs that same copy. Running `360convert.exe` on that PC takes care of it. To run it elsewhere, first put the `msvcp140.dll` from your build (`build\recomp\dlls`) in `isaac360\dlls`: 360convert keeps a DLL that is already there.
+The translation is made from the `msvcp140.dll` of the PC that built `default.xex`, and the console needs that same copy. Running 360convert on that PC takes care of it. To run it elsewhere, first put the `msvcp140.dll` from your build (`build\recomp\dlls`) in `isaac360\dlls`: 360convert keeps a DLL that is already there.
 
 Never share the `isaac360` folder or `default.xex`: they are made from your copy of the game.
 

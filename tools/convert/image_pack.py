@@ -15,7 +15,7 @@ bits), alpha (1: one byte a texel), the pixels' offset in the file and length, a
 
 --check compares the pack with the images the runtime decoded (ISAAC360_IMAGE_DUMP=folder: <key>.i360, "I360IMG1",
 the eight fields, the packed pixels): fields and pixels must match. The slow loops are in imgpack.dll
-(tools/convert/build_imgpack.cmd), which 360convert.exe carries.
+(tools/convert/build_imgpack.cmd), which the 360convert folder carries.
 """
 import ctypes
 import glob
@@ -46,8 +46,8 @@ PNG_SIG = b'\x89PNG\r\n\x1a\n'
 
 
 def helper():
-    """imgpack.dll: beside the frozen exe's files, else build/convert (tools/convert/build_imgpack.cmd)."""
-    places = [getattr(sys, '_MEIPASS', ''), HERE, os.path.join(ROOT, 'build', 'convert')]
+    """imgpack.dll: beside this module (the 360convert folder's app), else build/convert (build_imgpack.cmd)."""
+    places = [HERE, os.path.join(ROOT, 'build', 'convert')]
     for p in places:
         path = os.path.join(p, 'imgpack.dll')
         if p and os.path.isfile(path):

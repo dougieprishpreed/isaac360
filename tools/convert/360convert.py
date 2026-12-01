@@ -1,7 +1,7 @@
 """360convert: prepares your Steam copy of The Binding of Isaac: Rebirth (Repentance+ v1.9.7.17) for the Xbox 360 port.
 
-Run it from the folder that holds (or will hold) the isaac360 folder. It asks for isaac-ng.exe in your Steam game folder
-(a file open dialog), then writes into ./isaac360, making the folder if there is none:
+360convert.cmd runs it in its own folder, which holds (or will hold) the isaac360 folder. It asks for isaac-ng.exe in
+your Steam game folder (a file open dialog), then writes into ./isaac360, making the folder if there is none:
   game/isaac-ng.exe      the game's program (the console reads its data sections at start-up)
   game/resources/...     the game's resources, with the four archives that hold sound effects converted: each
                          effect's samples move to resources/packed/sfx.pcm and are read when it plays (the console has
@@ -20,10 +20,11 @@ Run it from the folder that holds (or will hold) the isaac360 folder. It asks fo
   README.txt
 Add your default.xex (README.md, "Building") and copy the folder to the console's drive.
 
-    360convert.exe [path to isaac-ng.exe or the game folder] [--no-pause]
+    360convert.cmd [path to isaac-ng.exe or the game folder] [--no-pause]
 
-The program is built by tools/convert/build_360convert.cmd (PyInstaller with a bootloader compiled from source, as a
-folder: 360convert.exe and _internal; Python's standard library only, and imgpack.dll: tools/convert/imgpack.cpp).
+The 360convert folder is made by tools/convert/build_360convert.cmd: 360convert.cmd, which runs this script on the
+official Python from python.org in python/ (no program of ours, nothing for antivirus engines to take for one), and
+app/ with this script, the modules it uses (Python's standard library only) and imgpack.dll (tools/convert/imgpack.cpp).
 """
 import ctypes
 import os
