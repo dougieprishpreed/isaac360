@@ -369,6 +369,7 @@ static void out_of_host_memory() {
         }
     }
     recomp_log_drain();
+    host_before_exit();
     _exit(3);
 }
 
@@ -387,6 +388,7 @@ void recomp_fatal(X86* c, const char* fmt, ...) {
     }
     esp_trace_dump();
     recomp_log_drain();
+    host_before_exit();
     _exit(3);
 }
 

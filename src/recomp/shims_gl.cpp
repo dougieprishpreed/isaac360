@@ -213,6 +213,15 @@ void gl_note_free_memory(uint32_t bytes) {
 // game thread never presents into a display that is closing (host_xsdk.cpp)
 std::atomic<bool> g_quitRequested(false);
 void (*g_hostQuit)() = 0;
+// Before every end of the title (the game's exit(), Back + Start, the watchdog's end, a fatal stop): what the platform
+// hands back first (host_xsdk.cpp BeforeExit: the audio client, the GPU's work)
+void (*g_hostBeforeExit)() = 0;
+void host_before_exit() {
+    static bool done = false;
+    if (done || !g_hostBeforeExit) return;
+    done = true;
+    g_hostBeforeExit();
+}
 static void log_line(const char* s) { recomp_log("%s", s); }
 
 bool gl_create_context() {

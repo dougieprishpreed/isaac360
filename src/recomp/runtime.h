@@ -199,6 +199,8 @@ uint64_t hle_image_pack_rereads();
 void gl_vk_serial(bool on);                 // gl_vk.cpp: the serial mode (a test script's "isaac360 serial: on")
 void gl_vk_serial_note(const char* line);
 void gl_vk_flight(bool on);                 // gl_vk.cpp: the flight recorder (a test script's "isaac360 flight: on")
+void host_before_exit();                    // shims_gl.cpp: the platform's last steps, before any _exit
+void gl_vk_finish_if_gl_thread();           // gl_vk.cpp: on the GL thread, the GPU's submitted work waited for
 bool hle_image_lock_free();                // the image cache's lock not taken (the stall report)
 bool gl_vk_pack_lock_free();               // gl_vk.cpp: the texture packer's lock not taken (the stall report)
 bool recomp_is_main_cpu(X86* c);           // the game's main thread (the first guest thread)

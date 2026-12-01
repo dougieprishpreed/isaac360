@@ -63,6 +63,7 @@ extern void (*g_hostAllocSites)(void (*line)(const char*), const char* when, int
 extern "C" int (*spire_alloc_failed)(void);         // big_alloc.c: a malloc that found no memory asks it, then tries again
 extern std::atomic<bool> g_quitRequested;           // shims_gl.cpp: the game thread quits at its frame's end
 extern void (*g_hostQuit)();
+extern void (*g_hostBeforeExit)();              // shims_gl.cpp: host_before_exit's step (BeforeExit)
 
 #ifndef ISAAC_GIT_COMMIT
 #define ISAAC_GIT_COMMIT "unknown"
@@ -299,7 +300,21 @@ void HostHeapParts(uint32_t* arena, uint32_t* inUse, uint32_t* big, uint32_t* fa
 void Quit() {
     vf_drain();                         // the files the game wrote reach the drive
     recomp_log_drain();
+    host_before_exit();
     _exit(0);
+}
+
+// Before the title ends (host_before_exit): the audio client goes back to XAudio and the GPU finishes what it was
+// given. xsdk's _exit hands back the present, the display and the GPU, but the audio render client stayed registered,
+// and the kernel's audio thread calls a title's client every 5.33 ms with frames in the title's memory. The user's
+// converted copy (2026-12-01): exited to the dashboard, the next start froze at the file select with its text
+// corrupted (the Guide dead too); a cold boot started cleanly.
+void BeforeExit() {
+    if (gAudioRunning) {
+        gAudioRunning = false;
+        (void)xsdk_audio_close();
+    }
+    gl_vk_finish_if_gl_thread();
 }
 
 // The GPU's command processor: its ring's read and write pointers (registers as xsdk's gpu_private.h maps them,
@@ -469,6 +484,7 @@ void AskReport(int still, uint32_t frame, int quit) {
 // there (console boot 57 froze silently in a floor's load, no stall report written, the watchdog's end never came;
 // boot 45 likewise). Then the title goes back to the dashboard as the fault handler does, with no drive write.
 [[noreturn]] void EndTitle(int still, uint32_t frame, int quit, int code) {
+    host_before_exit();                              // the audio client (not the GPU: this is the watchdog's thread)
     AskReport(still, frame, quit);
     const uint32_t asked = g_reportAsk.load();
     for (int i = 0; i < 60 && g_reportDone.load() != asked; ++i) {
@@ -587,6 +603,7 @@ void* GameMain(void*) {
     g_hostHeapBytes = HostHeapBytes;
     g_hostHeapParts = HostHeapParts;
     g_hostQuit = Quit;
+    g_hostBeforeExit = BeforeExit;
     gl_vk_flight_status(FlightStatus);
     if (ReserveTake() < 0) recomp_log("memory: no memory for the emergency reserve at start-up");
     {
@@ -732,5 +749,6 @@ int main() {
     if (pthread_create(&game, &attr, GameMain, 0) != 0) GameMain(0);
     else pthread_join(game, 0);
     fflush(stdout);
+    host_before_exit();
     _exit(gExitCode);
 }

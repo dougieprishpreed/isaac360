@@ -714,6 +714,7 @@ void s_exit(X86* c) {
     recomp_log("game exit(%d)", (int)ARG(c, 0));
     vf_drain();                        // the files the game wrote reach the drive
     recomp_log_drain();
+    host_before_exit();
     _exit((int)ARG(c, 0));
 }
 void s_abort(X86* c) { recomp_fatal(c, "abort()"); }

@@ -831,6 +831,11 @@ const Image* g_makingImage = 0;
 // runtime.cpp's g_memoryPressureHook: when guest memory can't be committed on the GL thread, idle textures give their
 // images back first (another thread's allocation fails as before: the GL state is this thread's alone)
 std::thread::id g_glThread;
+// the title is ending (host_before_exit): what was submitted finishes before xsdk's _exit hands the GPU back
+// (vulkan4xenon's wait is bounded: a wedged GPU returns after its timeout); another thread leaves the queue alone
+void gl_vk_finish_if_gl_thread() {
+    if (g_ready && g_dev && std::this_thread::get_id() == g_glThread) vkQueueWaitIdle(g_queue);
+}
 bool gl_vk_memory_pressure() {
     static bool busy = false;
     if (busy || !g_dev || std::this_thread::get_id() != g_glThread) return false;
