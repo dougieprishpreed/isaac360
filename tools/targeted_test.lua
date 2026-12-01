@@ -125,11 +125,13 @@ local HEAVY_BOSSES = {
     {909, 0, "The Scourge"}, {79, 2, "The Blighted Ovum"}, {903, 0, "The Visage"}, {266, 0, "Mama Gurdy"},
     {912, 0, "Mother"}, {950, 0, "Dogma"}, {904, 0, "Siren"}, {406, 1, "Ultra Greedier"}, {412, 0, "Delirium"},
 }
--- the floor change console boots 57 and 58 froze in, every time: the serial mode (gl_vk.cpp) writes each GPU command
--- and each line of the game's log to isaac360_serial.log, on the drive before it runs, through the floor's load
-step(30, nil, function() Isaac.DebugString("isaac360 serial: on") end)
+-- the floor change console boots 57 and 58 froze in, every time (boot 59, waiting for the GPU after each command in
+-- the serial mode, did not): the flight recorder (gl_vk.cpp) keeps each GPU command, GPU memory taken and given back,
+-- each submit and wait and the game's log lines, and its own thread writes them to isaac360_flight.log every 20 ms,
+-- nothing waited for, through the floor's load
+step(30, nil, function() Isaac.DebugString("isaac360 flight: on") end)
 step(1, nil, command("stage 1"))
-step(30, nil, function() Isaac.DebugString("isaac360 serial: off") end)   -- the floor's load and its first second
+step(60, nil, function() Isaac.DebugString("isaac360 flight: off") end)   -- the floor's load and its first two seconds
 for _, b in ipairs(HEAVY_BOSSES) do
     step(60, nil, command("goto d.420"))
     step(30, b[3] .. " spawned (12 s; 60% and 25% health on the way)", function()

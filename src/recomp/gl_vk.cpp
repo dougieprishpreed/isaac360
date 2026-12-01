@@ -15,10 +15,12 @@
 #include "lz.h"
 #include "vfile.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <memory>
+#include <new>
 #include <mutex>
 #include <map>
 #include <math.h>
@@ -349,6 +351,28 @@ VkSampler g_lastSamplers[SAMPLER_SLOTS];
 
 // ---- GL state ---------------------------------------------------------------------------------------------
 std::map<uint32_t, Texture> g_textures;
+// A texture by name for the draws, a map search at most once while it lives: a draw looked its textures and its
+// target's up 3-5 times, each search of the ~1,000-texture map a chain of cache misses on the console (~0.3 us each).
+// Map nodes stay where they are until erased, and delete_texture, the one erase, drops the name here.
+enum { TEX_CACHE = 64 };
+struct TexCached {
+    uint32_t name;
+    Texture* t;
+};
+TexCached g_texCache[TEX_CACHE];
+Texture* find_texture(uint32_t name) {
+    TexCached& e = g_texCache[name % TEX_CACHE];
+    if (e.t && e.name == name) return e.t;
+    std::map<uint32_t, Texture>::iterator it = g_textures.find(name);
+    if (it == g_textures.end()) return 0;
+    e.name = name;
+    e.t = &it->second;
+    return e.t;
+}
+void forget_texture(uint32_t name) {
+    TexCached& e = g_texCache[name % TEX_CACHE];
+    if (e.name == name) e.t = 0;
+}
 std::map<uint32_t, Renderbuffer> g_renderbuffers;
 std::map<uint32_t, Fbo> g_fbos;
 std::map<uint32_t, ShaderObj> g_shaderObjs;
@@ -492,7 +516,89 @@ void serial_point(const char* what) {
     flush_wait();
 }
 
-bool tracing() { return traced_frame() || (load_tracing() && !g_replaying) || (g_serial && !g_replaying); }
+// The flight recorder (a test script's Lua "isaac360 flight: on" / "off", shims_crt.cpp): the serial mode's lines (each
+// pass, clear, draw, upload and image made, and the game's log lines), the GPU memory taken and given back, the submits
+// and the waits for the GPU go into a ring in memory as they happen, and a thread of its own, on a hardware thread
+// nothing else uses, writes them to isaac360_flight.log and flushes it to the drive every 20 ms with a status line (the
+// frame, where the game's thread is in host code, and the platform's: gl_vk_flight_status). Nothing waits, so the GPU
+// runs as it does in play: console boot 59 went through the floor change boots 57 and 58 froze in under the serial
+// mode, which waits for the GPU after each command, and did not freeze. A freeze that stops only the game's thread
+// leaves status lines after its last command; one that stops every thread ends the file within ~20 ms of it.
+bool g_flight = false;
+enum { FLIGHT_LINES = 2048, FLIGHT_LINE = 176 };
+char (*g_flightRing)[FLIGHT_LINE] = 0;
+std::atomic<uint32_t> g_flightHead(0);
+WaitClock::time_point g_flightStart;
+void (*g_flightStatus)(char* out, size_t size) = 0;
+void flight_line(const char* s) {
+    if (!g_flightRing) return;
+    const uint32_t h = g_flightHead.load(std::memory_order_relaxed);
+    snprintf(g_flightRing[h % FLIGHT_LINES], FLIGHT_LINE, "%9.1f %s", since(g_flightStart), s);
+    g_flightHead.store(h + 1, std::memory_order_release);
+}
+void flight_note(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void flight_note(const char* fmt, ...) {
+    if (!g_flight) return;
+    char buf[FLIGHT_LINE];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    flight_line(buf);
+}
+void flight_sync(FILE* f) {
+    fflush(f);
+#if defined(_WIN32)
+    _commit(_fileno(f));
+#else
+    fsync(fileno(f));
+#endif
+}
+void flight_thread(void*) {
+    FILE* f = fopen((recomp_out_dir() + "/isaac360_flight.log").c_str(), "w");
+    if (!f) return;
+    uint32_t tail = 0;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const uint32_t head = g_flightHead.load(std::memory_order_acquire);
+        if (head - tail > FLIGHT_LINES) {
+            fprintf(f, "flight: %u lines lost (the ring holds %u)\n", head - tail - FLIGHT_LINES, (unsigned)FLIGHT_LINES);
+            tail = head - FLIGHT_LINES;
+        }
+        const bool wrote = tail != head;
+        for (; tail != head; ++tail) {
+            fputs(g_flightRing[tail % FLIGHT_LINES], f);
+            fputc('\n', f);
+        }
+        if (wrote) flight_sync(f);
+        if (!g_flight) continue;
+        // the status after the lines are on the drive: the platform's part reads the GPU's registers, which a wedged
+        // GPU may never answer
+        const char* step = g_mainStep;
+        fprintf(f, "%9.1f status: frame %u; the game's thread in host code: %s", since(g_flightStart), gl_frame_count(),
+                step ? step : "nothing marked");
+        if (g_flightStatus) {
+            char platform[200];
+            platform[0] = 0;
+            g_flightStatus(platform, sizeof(platform));
+            fprintf(f, "; %s", platform);
+        }
+        fputc('\n', f);
+        flight_sync(f);
+    }
+}
+
+bool load_trace_all() {
+    static const bool all = getenv("ISAAC360_TRACE_LOADS_ALL") != 0;
+    return all;
+}
+// A load trace keeps the frames drawn while the loading screen is up (g_recOn: the frames kept to draw it again), or
+// all frames under ISAAC360_TRACE_LOADS_ALL: it kept every frame of every run, a formatted line and a string at each
+// of a heavy room's ~180 draws a frame, only to drop them at the frame's end (console boot 59's targeted test).
+bool tracing() {
+    return traced_frame() || (load_tracing() && !g_replaying && (g_recOn || load_trace_all())) ||
+           ((g_serial || g_flight) && !g_replaying);
+}
 // a trace line: to the log for a traced frame, else kept for the load trace
 void trace_out(const char* fmt, ...) {
     char buf[480];
@@ -501,8 +607,10 @@ void trace_out(const char* fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     if (g_serial && !g_replaying) serial_line(buf);
+    if (g_flight && !g_replaying) flight_line(buf);
     if (traced_frame()) recomp_log("%s", buf);
-    else if (load_tracing() && g_loadTrace.size() < LOAD_TRACE_LINES) g_loadTrace.push_back(buf);
+    else if (load_tracing() && (g_recOn || load_trace_all()) && g_loadTrace.size() < LOAD_TRACE_LINES)
+        g_loadTrace.push_back(buf);
 }
 // at each frame's end: a load frame's trace written, any other frame's dropped
 void load_trace_frame_end(double frameMs) {
@@ -512,8 +620,7 @@ void load_trace_frame_end(double frameMs) {
     // ISAAC360_TRACE_LOADS_MS=N (the PC's loads are quick) and ISAAC360_TRACE_LOADS_ALL=1 (loads that drew no loading
     // screen too: a floor change by the debug console's stage command, console boots 57-58's freeze)
     static const double minMs = getenv("ISAAC360_TRACE_LOADS_MS") ? atof(getenv("ISAAC360_TRACE_LOADS_MS")) : LOAD_TRACE_MS;
-    static const bool all = getenv("ISAAC360_TRACE_LOADS_ALL") != 0;
-    if (frameMs >= minMs && (replayed || all)) {
+    if (frameMs >= minMs && (replayed || load_trace_all())) {
         --g_loadTraceLeft;
         recomp_log("load trace: frame %u ran %.0f ms, %u lines follow", gl_frame_count(), frameMs,
                    (unsigned)g_loadTrace.size());
@@ -567,6 +674,17 @@ void log_once(const char* fmt, ...) {
     if (g_onceLogged[buf]++) return;
     recomp_log("gl_vk: %s", buf);
 }
+// log_once on a path taken at every draw or GL call: past its first 16 calls the site formats nothing. log_once formats
+// the line and looks it up at every call, and the alpha test's, at every draw (the game never turns GL's alpha test
+// on), cost each of a heavy room's ~180 draws a frame a formatted float, a string and a map search on the console.
+#define LOG_ONCE_HOT(...)                \
+    do {                                 \
+        static uint32_t hotCalls_ = 0;   \
+        if (hotCalls_ < 16) {            \
+            ++hotCalls_;                 \
+            log_once(__VA_ARGS__);       \
+        }                                \
+    } while (0)
 
 // ---- Vulkan helpers ---------------------------------------------------------------------------------------
 int find_memory(uint32_t bits, VkMemoryPropertyFlags need, VkMemoryPropertyFlags want) {
@@ -586,6 +704,28 @@ uint64_t pack_copies_go(bool all);
 uint64_t g_readPixels = 0;                          // glReadPixels calls so far (the room lines)
 uint64_t g_readPixelsWaited = 0;                    // those that waited for the GPU
 
+// GPU memory from vulkan4xenon, timed (on the console physically contiguous memory, MmAllocatePhysicalMemoryEx; a
+// buffer of cached memory, the C heap): console boot 59's menu after its run took 1.1-1.4 s to make one or two 4-8 MB
+// images, nearly all of a title-screen hitch and not yet accounted for, and the floor change boots 57 and 58 froze in
+// makes an 8 MB one. One taking 20 ms or more is logged (40 a session); the flight recorder has each.
+double g_allocMs = 0;
+uint32_t g_allocSlow = 0;
+bool timed_allocate(const VkMemoryAllocateInfo& ai, VkDeviceMemory* mem, const char* what, int w, int h) {
+    flight_note("memory: %u KB for %s %dx%d...", (unsigned)(ai.allocationSize >> 10), what, w, h);
+    WaitClock::time_point t0 = WaitClock::now();
+    const bool ok = vkAllocateMemory(g_dev, &ai, 0, mem) == VK_SUCCESS;
+    const double ms = since(t0);
+    g_allocMs += ms;
+    flight_note("memory: %s in %.1f ms", ok ? "taken" : "none", ms);
+    if (ms >= 20.0 && g_allocSlow < 40) {
+        ++g_allocSlow;
+        recomp_log("gl_vk: %u KB of GPU memory for %s %dx%d took %.0f ms (%s; %u MB free after)",
+                   (unsigned)(ai.allocationSize >> 10), what, w, h, ms, ok ? "taken" : "none found",
+                   g_hostFreeMemory ? g_hostFreeMemory() >> 20 : 0u);
+    }
+    return ok;
+}
+
 bool make_buffer(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags want) {
     memset(&b, 0, sizeof(b));
     VkBufferCreateInfo bi;
@@ -603,8 +743,9 @@ bool make_buffer(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage, VkMemor
     ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = (uint32_t)type;
-    bool got = type >= 0 && vkAllocateMemory(g_dev, &ai, 0, &b.mem) == VK_SUCCESS;
-    if (!got && type >= 0 && reclaim_images(false)) got = vkAllocateMemory(g_dev, &ai, 0, &b.mem) == VK_SUCCESS;
+    const char* what = (want & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? "a cached buffer" : "a buffer";
+    bool got = type >= 0 && timed_allocate(ai, &b.mem, what, (int)size, 1);
+    if (!got && type >= 0 && reclaim_images(false)) got = timed_allocate(ai, &b.mem, what, (int)size, 1);
     if (!got) {
         recomp_log("gl_vk: no memory for a %u-byte buffer", (unsigned)size);
         vkDestroyBuffer(g_dev, b.buf, 0);
@@ -706,14 +847,16 @@ bool make_image(Image& im, int w, int h, VkFormat format, bool depth) {
         int& failing;
         VkMemoryAllocateInfo& ai;
         Image& im;
+        int w, h;
+        bool depth;
         bool operator()() {
             if (failing > 0) {
                 --failing;
                 return false;
             }
-            return vkAllocateMemory(g_dev, &ai, 0, &im.mem) == VK_SUCCESS;
+            return timed_allocate(ai, &im.mem, depth ? "a depth image" : "an image", w, h);
         }
-    } attempt = {failing, ai, im};
+    } attempt = {failing, ai, im, w, h, depth};
     bool got = type >= 0 && !forcedFail && attempt();
     if (!got && type >= 0) {
         const Image* outer = g_makingImage;
@@ -798,6 +941,11 @@ void retire_image(Image& im) {
 }
 
 void free_garbage(Frame& f) {
+    if (g_flight && !f.garbage.empty()) {
+        uint64_t bytes = 0;
+        for (size_t i = 0; i < f.garbage.size(); ++i) bytes += f.garbage[i].image.bytes + f.garbage[i].buffer.bytes;
+        flight_note("memory: %u images and buffers given back (%u KB)", (unsigned)f.garbage.size(), (unsigned)(bytes >> 10));
+    }
     for (size_t i = 0; i < f.garbage.size(); ++i) {
         Garbage& g = f.garbage[i];
         g_garbageBytes -= g.image.bytes < g_garbageBytes ? g.image.bytes : g_garbageBytes;
@@ -860,11 +1008,13 @@ void flush_wait() {
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &f.cmd;
+    flight_note("gpu: what is recorded submitted mid-frame, then waited for...");
     vkQueueSubmit(g_queue, 1, &si, VK_NULL_HANDLE);
     g_frameFlushed[g_frame] = true;
     WaitClock::time_point t0 = WaitClock::now();
     vkQueueWaitIdle(g_queue);
     g_waitIdle += since(t0);
+    flight_note("gpu: idle after %.1f ms", since(t0));
     vkResetCommandBuffer(f.cmd, 0);
     g_recording = false;
     ring_high(f.vOff, f.iOff, f.uOff);
@@ -957,8 +1107,15 @@ VkSampler sampler_for(uint32_t minF, uint32_t magF, uint32_t wrapS, uint32_t wra
                 : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         key |= (uint32_t)mode[i] << (4 + 4 * i);
     }
+    static uint32_t lastKey = 0xffffffffu;          // runs of draws share one
+    static VkSampler last = VK_NULL_HANDLE;
+    if (key == lastKey && last) return last;
     std::map<uint32_t, VkSampler>::iterator it = g_samplers.find(key);
-    if (it != g_samplers.end()) return it->second;
+    if (it != g_samplers.end()) {
+        lastKey = key;
+        last = it->second;
+        return it->second;
+    }
     VkSamplerCreateInfo si;
     memset(&si, 0, sizeof(si));
     si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
@@ -1203,12 +1360,12 @@ bool current_target(Target& t) {
         t.depth = &g_defDepth;
     } else {
         Fbo& f = g_fbos[g_fbo];
-        std::map<uint32_t, Texture>::iterator ct = g_textures.find(f.color);
-        if (ct == g_textures.end() || !ct->second.img.image) {
-            log_once("framebuffer %u has no colour texture", g_fbo);
+        Texture* ct = find_texture(f.color);
+        if (!ct || !ct->img.image) {
+            LOG_ONCE_HOT("framebuffer %u has no colour texture", g_fbo);
             return false;
         }
-        t.color = &ct->second.img;
+        t.color = &ct->img;
         std::map<uint32_t, Renderbuffer>::iterator rt = g_renderbuffers.find(f.depth);
         Renderbuffer* rb = rt != g_renderbuffers.end() && rt->second.w > 0 ? &rt->second : 0;
         t.depth = 0;
@@ -1324,7 +1481,7 @@ VkBlendFactor blend_factor(uint32_t f) {
     case 0x307: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
     case 0x308: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
     }
-    log_once("blend factor 0x%x", f);
+    LOG_ONCE_HOT("blend factor 0x%x", f);
     return VK_BLEND_FACTOR_ONE;
 }
 
@@ -2368,10 +2525,12 @@ bool materialize(Texture& t) {
     const int texelBytes = t.alpha ? 1 : 4;
     if (tracing()) trace_out("trace: image made %dx%d%s%s%s", t.lw, t.lh, t.alpha ? " alpha" : "", t.solid ? " solid" : "",
                              t.key.empty() ? "" : (" " + t.key).c_str());
+    const double allocBefore = g_allocMs;
     if (!make_image(t.img, t.lw, t.lh, (VkFormat)(t.alpha ? ALPHA_FORMAT : COLOR_FORMAT), false)) {
         if (tracing()) trace_out("trace: no memory for that image");
         return false;
     }
+    const double made = since(t0), alloc = g_allocMs - allocBefore;
     if (t.solid) {
         clear_image(t.img, t.solidRgba, true);
         return true;
@@ -2382,12 +2541,28 @@ bool materialize(Texture& t) {
         return true;
     }
     std::vector<uint8_t> px((size_t)t.lw * t.lh * texelBytes), tmp;
+    const bool reread = t.lz.empty();
+    WaitClock::time_point r0 = WaitClock::now();
     const std::vector<uint8_t>* lz = packed_pixels(t, tmp);
+    const double read = since(r0);
+    WaitClock::time_point u0 = WaitClock::now();
     if (!lz || !lz_decompress(&(*lz)[0], lz->size(), &px[0], px.size())) {
         log_once("lz: a packed texture did not unpack");
         std::fill(px.begin(), px.end(), 0);
     }
+    const double unpacked = since(u0);
+    WaitClock::time_point c0 = WaitClock::now();
     upload_rgba(t.img, 0, 0, t.lw, t.lh, &px[0], true, texelBytes);
+    // an image that took 100 ms or more, part by part (console boot 59's title-screen hitches: 1.1 s for 8 MB)
+    const double total = since(t0);
+    static uint32_t slowLogged = 0;
+    if (total >= 100.0 && slowLogged < 40) {
+        ++slowLogged;
+        recomp_log("gl_vk: a %dx%d image (%s) made in %.0f ms: the image and its memory %.0f (the allocation %.0f), "
+                   "%s %.0f (%u KB), unpacked %.0f, the upload recorded %.0f", t.lw, t.lh, t.key.c_str(), total, made,
+                   alloc, reread ? "the pack's copy read again" : "its packed copy", read,
+                   lz ? (unsigned)(lz->size() >> 10) : 0u, unpacked, since(c0));
+    }
     return true;
 }
 
@@ -2619,7 +2794,7 @@ float attr_component(const VertexArray& a, uint32_t base, int c) {
     case GL_UNSIGNED_SHORT: { float v = (float)RD16(base + 2 * c); return a.normalized ? v / 65535.0f : v; }
     case GL_SHORT: { float v = (float)(int16_t)RD16(base + 2 * c); return a.normalized ? v / 32767.0f : v; }
     }
-    log_once("vertex attribute type 0x%x", a.type);
+    LOG_ONCE_HOT("vertex attribute type 0x%x", a.type);
     return 0.0f;
 }
 
@@ -2660,7 +2835,7 @@ void bloom_rows(Program& p, uint32_t first) {
         return;
     }
     Image& im = src->img;
-    log_once("gl_vk: bloom's rows from a %dx%d scene (drawn %dx%d), %g apart", im.w, im.h, im.drawnW, im.drawnH, rx);
+    LOG_ONCE_HOT("gl_vk: bloom's rows from a %dx%d scene (drawn %dx%d), %g apart", im.w, im.h, im.drawnW, im.drawnH, rx);
     if (!g_bloomRows.image || g_bloomRows.w != im.w || g_bloomRows.h != im.h) {
         if (g_bloomRows.image) {
             Frame& f = g_frames[g_frame];
@@ -2901,6 +3076,7 @@ void delete_texture(std::map<uint32_t, Texture>::iterator it) {
     if (g_inPass && it->second.img.view == g_passKey.color) end_pass();
     if (!pool_put(it->second)) retire_image(it->second.img);
     drop_packed(it->second);
+    forget_texture(it->first);
     g_textures.erase(it);
 }
 
@@ -2934,13 +3110,13 @@ void draw(uint32_t mode, int count, uint32_t indexType, uint32_t indices, int fi
     Program& p = *lastProgram;
     if (!p.linked) return;
     if (!g_alphaTest || g_alphaFunc != GL_GREATER || g_alphaRef != 0.0f)
-        log_once("alpha test %s func 0x%x ref %g differs from the converted shaders' GREATER 0", g_alphaTest ? "on" : "off",
+        LOG_ONCE_HOT("alpha test %s func 0x%x ref %g differs from the converted shaders' GREATER 0", g_alphaTest ? "on" : "off",
                  g_alphaFunc, g_alphaRef);
     VkPrimitiveTopology topo = mode == GL_TRIANGLES ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
                              : mode == GL_TRIANGLE_STRIP ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
                              : mode == GL_TRIANGLE_FAN ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN : VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
     if (topo == VK_PRIMITIVE_TOPOLOGY_MAX_ENUM) {
-        log_once("draw mode 0x%x", mode);
+        LOG_ONCE_HOT("draw mode 0x%x", mode);
         return;
     }
     // the vertex range the indices use (one list kept for every draw: the game's thread alone draws)
@@ -2970,17 +3146,16 @@ void draw(uint32_t mode, int count, uint32_t indexType, uint32_t indices, int fi
         for (size_t u = 0; u < p.uniforms.size(); ++u) {
             if (p.uniforms[u].bytes >= 0) continue;
             uint32_t unit = (uint32_t)p.samplerUnit[p.uniforms[u].offset];
-            std::map<uint32_t, Texture>::iterator it = g_textures.find(unit < MAX_UNITS ? g_units[unit] : 0);
-            if (it != g_textures.end()) it->second.pin = g_drawPin;
-            if (it != g_textures.end() && !it->second.img.image && has_pixels(it->second))
-                making += (size_t)it->second.lw * it->second.lh * (it->second.alpha ? 1 : 4);
+            Texture* t = find_texture(unit < MAX_UNITS ? g_units[unit] : 0);
+            if (t) t->pin = g_drawPin;
+            if (t && !t->img.image && has_pixels(*t)) making += (size_t)t->lw * t->lh * (t->alpha ? 1 : 4);
         }
         if (making) check_free_memory(making, false);
-        for (size_t u = 0; u < p.uniforms.size(); ++u) {
+        for (size_t u = 0; making && u < p.uniforms.size(); ++u) {
             if (p.uniforms[u].bytes >= 0) continue;
             uint32_t unit = (uint32_t)p.samplerUnit[p.uniforms[u].offset];
-            std::map<uint32_t, Texture>::iterator it = g_textures.find(unit < MAX_UNITS ? g_units[unit] : 0);
-            if (it != g_textures.end() && !it->second.img.image && has_pixels(it->second)) materialize(it->second);
+            Texture* t = find_texture(unit < MAX_UNITS ? g_units[unit] : 0);
+            if (t && !t->img.image && has_pixels(*t)) materialize(*t);
         }
     }
     f = &g_frames[g_frame];
@@ -3019,8 +3194,8 @@ void draw(uint32_t mode, int count, uint32_t indexType, uint32_t indices, int fi
         uint32_t b[2];                                  // water_v2: calm where CurrentDir is +-0 in both lanes
         memcpy(b, p.push + p.calmU, 8);
         plain = ((b[0] | b[1]) & 0x7fffffffu) == 0;
-        if (plain) log_once("%s draws calm (CurrentDir 0) with its twin", p.desc->label);
-        else log_once("%s draws a current (CurrentDir not 0) with the whole shader", p.desc->label);
+        if (plain) LOG_ONCE_HOT("%s draws calm (CurrentDir 0) with its twin", p.desc->label);
+        else LOG_ONCE_HOT("%s draws a current (CurrentDir not 0) with the whole shader", p.desc->label);
     }
     for (uint32_t v = 0; v < nverts; ++v) {
         for (size_t a = 0; a < p.attrs.size(); ++a) {
@@ -3205,7 +3380,7 @@ void emit_draw(Program& p, VkPrimitiveTopology topo, int count, uint32_t nverts,
     k.depthFunc = k.depthTest ? g_depthFunc : 0x0207;
     // the converted shaders drop a fragment by writing depth 0, which fails only a GREATER test (shaders.py)
     if (!k.depthTest || g_depthFunc != GL_GREATER)
-        log_once("a draw without the depth test GREATER (test %s, func 0x%x): its transparent texels are drawn",
+        LOG_ONCE_HOT("a draw without the depth test GREATER (test %s, func 0x%x): its transparent texels are drawn",
                  k.depthTest ? "on" : "off", g_depthFunc);
     k.topology = (uint32_t)topo;
     k.plain = plain;
@@ -3229,30 +3404,32 @@ void emit_draw(Program& p, VkPrimitiveTopology topo, int count, uint32_t nverts,
     std::string texInfo;
     VkImageView views[SAMPLER_SLOTS];
     VkSampler samplers[SAMPLER_SLOTS];
+    static VkSampler nearest = VK_NULL_HANDLE;      // samplers are made once and kept
+    if (!nearest) nearest = sampler_for(GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
     for (int i = 0; i < SAMPLER_SLOTS; ++i) {
         views[i] = g_dummy.view;
-        samplers[i] = sampler_for(GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+        samplers[i] = nearest;
     }
     for (size_t u = 0; u < p.uniforms.size(); ++u) {
         if (p.uniforms[u].bytes >= 0) continue;
         int binding = p.uniforms[u].offset;
         uint32_t unit = (uint32_t)p.samplerUnit[binding];
         uint32_t tex = unit < MAX_UNITS ? g_units[unit] : 0;
-        std::map<uint32_t, Texture>::iterator it = g_textures.find(tex);
-        if (it == g_textures.end() || !it->second.img.image) continue;
-        if (it->second.img.view == g_passKey.color) log_once("a draw samples the texture it renders to");
-        views[binding] = it->second.img.view;
-        it->second.drawFrame = gl_frame_count();
-        ++it->second.draws;
-        samplers[binding] = sampler_for(it->second.minFilter, it->second.magFilter, it->second.wrapS, it->second.wrapT);
+        Texture* tp = find_texture(tex);
+        if (!tp || !tp->img.image) continue;
+        Texture& tt = *tp;
+        if (tt.img.view == g_passKey.color) LOG_ONCE_HOT("a draw samples the texture it renders to");
+        views[binding] = tt.img.view;
+        tt.drawFrame = gl_frame_count();
+        ++tt.draws;
+        samplers[binding] = sampler_for(tt.minFilter, tt.magFilter, tt.wrapS, tt.wrapT);
         if (bloom && binding == 1) {
             views[1] = g_bloomView;
             samplers[1] = g_bloomSampler;
         }
         if (tracing()) {
             char b[64];
-            snprintf(b, sizeof(b), " %d:tex%u %dx%d%s", binding, tex, it->second.img.w, it->second.img.h,
-                     it->second.target ? " target" : "");
+            snprintf(b, sizeof(b), " %d:tex%u %dx%d%s", binding, tex, tt.img.w, tt.img.h, tt.target ? " target" : "");
             texInfo += b;
         }
     }
@@ -3411,7 +3588,7 @@ void pass_area_for_draw() {
         att[n].clearValue.depthStencil.stencil = 0;
         ++n;
     }
-    log_once("gl_vk: a pass grew past its target's drawn area (%dx%d to %dx%d)", oldW, oldH, g_passW, g_passH);
+    LOG_ONCE_HOT("gl_vk: a pass grew past its target's drawn area (%dx%d to %dx%d)", oldW, oldH, g_passW, g_passH);
     if (!n) return;
     VkClearRect r[2];
     memset(r, 0, sizeof(r));
@@ -3559,7 +3736,7 @@ void vk_glGetIntegerv(X86* c) {
     case GL_CURRENT_PROGRAM: WR32(out, g_program); break;
     case GL_ACTIVE_TEXTURE: WR32(out, GL_TEXTURE0 + g_activeUnit); break;
     case GL_UNPACK_ALIGNMENT: case GL_PACK_ALIGNMENT: WR32(out, 4); break;
-    default: log_once("glGetIntegerv 0x%x", pname); WR32(out, 0); break;
+    default: LOG_ONCE_HOT("glGetIntegerv 0x%x", pname); WR32(out, 0); break;
     }
     RET_STD(c, 2, 0);
 }
@@ -3569,7 +3746,7 @@ void vk_glEnable_(X86* c, bool on) {
     case GL_CULL_FACE: g_cull = on; break;
     case GL_DEPTH_TEST: g_depthTest = on; break;
     case GL_ALPHA_TEST: g_alphaTest = on; break;
-    default: if (on) log_once("glEnable 0x%x", ARG(c, 0)); break;
+    default: if (on) LOG_ONCE_HOT("glEnable 0x%x", ARG(c, 0)); break;
     }
     RET_STD(c, 1, 0);
 }
@@ -3589,7 +3766,7 @@ void vk_glBlendFunc(X86* c) {
 }
 void vk_glBlendEquation(X86* c) {
     g_blendEq = ARG(c, 0);
-    if (g_blendEq != 0x8006) log_once("glBlendEquation 0x%x", g_blendEq);
+    if (g_blendEq != 0x8006) LOG_ONCE_HOT("glBlendEquation 0x%x", g_blendEq);
     RET_STD(c, 1, 0);
 }
 void vk_glCullFace(X86* c) { g_cullFace = ARG(c, 0); RET_STD(c, 1, 0); }
@@ -3618,8 +3795,7 @@ void vk_glFlush(X86* c) { RET_STD(c, 0, 0); }
 
 void vk_glGenTextures(X86* c) { gen_names(ARG(c, 0), ARG(c, 1)); RET_STD(c, 2, 0); }
 Texture& texture(uint32_t name) {
-    std::map<uint32_t, Texture>::iterator it = g_textures.find(name);
-    if (it != g_textures.end()) return it->second;
+    if (Texture* known = find_texture(name)) return *known;
     Texture& t = g_textures[name];
     memset(&t.img, 0, sizeof(t.img));
     t.minFilter = 0x2702;                   // GL_NEAREST_MIPMAP_LINEAR
@@ -3678,7 +3854,7 @@ void vk_glTexParameteri(X86* c) {
     case GL_TEXTURE_MAG_FILTER: t.magFilter = v; break;
     case GL_TEXTURE_WRAP_S: t.wrapS = v; break;
     case GL_TEXTURE_WRAP_T: t.wrapT = v; break;
-    default: log_once("glTexParameteri 0x%x 0x%x", pname, v); break;
+    default: LOG_ONCE_HOT("glTexParameteri 0x%x 0x%x", pname, v); break;
     }
     RET_STD(c, 3, 0);
 }
@@ -4177,9 +4353,20 @@ void vk_glGetUniformLocation(X86* c) {
     }
     RET_STD(c, 2, (uint32_t)loc);
 }
+// the program in use, searched for once each time it changes (programs are never erased; map nodes stay put): the
+// game sets 6-10 uniforms a draw, each of which looked it up twice
+Program& cur_program() {
+    static uint32_t name = 0;
+    static Program* p = 0;
+    if (!p || name != g_program) {
+        p = &g_programs[g_program];
+        name = g_program;
+    }
+    return *p;
+}
 Uniform* uniform_at(int loc) {
     if (!g_program || loc < 0) return 0;
-    Program& p = g_programs[g_program];
+    Program& p = cur_program();
     return (size_t)loc < p.uniforms.size() ? &p.uniforms[(size_t)loc] : 0;
 }
 void vk_glUniform1i(X86* c) {
@@ -4188,14 +4375,14 @@ void vk_glUniform1i(X86* c) {
     RET_STD(c, 2, 0);
     Uniform* u = uniform_at(loc);
     if (!u) return;
-    Program& p = g_programs[g_program];
+    Program& p = cur_program();
     if (u->bytes < 0) p.samplerUnit[u->offset] = (int)v;
     else memcpy(p.push + u->offset, &v, 4);
 }
 void uniform_floats(int loc, uint32_t src, int n) {
     Uniform* u = uniform_at(loc);
     if (!u || u->bytes < 0) return;
-    Program& p = g_programs[g_program];
+    Program& p = cur_program();
     if (n * 4 > u->bytes) n = u->bytes / 4;
     for (int i = 0; i < n; ++i) {
         float f = RDF(src + 4 * i);
@@ -4210,7 +4397,7 @@ void vk_glUniformMatrix4fv(X86* c) {
     if (transpose) {
         Uniform* u = uniform_at(loc);
         if (!u || u->bytes < 64) return;
-        Program& p = g_programs[g_program];
+        Program& p = cur_program();
         for (int col = 0; col < 4; ++col)
             for (int row = 0; row < 4; ++row) {
                 float f = RDF(src + 4 * (row * 4 + col));
@@ -4224,7 +4411,7 @@ void vk_glUniform1f(X86* c) {
     Uniform* u = uniform_at((int)ARG(c, 0));
     if (u && u->bytes >= 4) {
         float f = ARGF(c, 1);
-        memcpy(g_programs[g_program].push + u->offset, &f, 4);
+        memcpy(cur_program().push + u->offset, &f, 4);
     }
     RET_STD(c, 2, 0);
 }
@@ -4334,6 +4521,7 @@ void next_frame() {
     MainStep step("gl_vk: waiting for the GPU (a frame's fence)");
     vkWaitForFences(g_dev, 1, &f.fence, VK_TRUE, ~0ull);
     g_waitFence += since(t0);
+    flight_note("gpu: frame slot %d's fence passed after %.1f ms", g_frame, since(t0));
     vkResetFences(g_dev, 1, &f.fence);
     if (g_queries && g_frameTimed[g_frame] && !g_frameFlushed[g_frame]) {
         uint64_t t[2];
@@ -4444,7 +4632,24 @@ void gl_vk_serial(bool on) {
 }
 void gl_vk_serial_note(const char* line) {
     if (g_serial) serial_line(line);
+    if (g_flight) flight_line(line);
 }
+void gl_vk_flight(bool on) {
+    if (on == g_flight) return;
+    if (on && !g_flightRing) {
+        g_flightRing = new (std::nothrow) char[FLIGHT_LINES][FLIGHT_LINE];
+        if (!g_flightRing) return;
+        g_flightStart = WaitClock::now();
+        if (!host_thread_start(flight_thread, 0, 64u << 10, "flight")) {
+            recomp_log("gl_vk: no thread for the flight recorder");
+            return;
+        }
+    }
+    if (!on) flight_line("flight: off");
+    g_flight = on;
+    if (on) flight_line("flight: on (passes, clears, draws, uploads, GPU memory, submits, the game's log; 20 ms to the drive)");
+}
+void gl_vk_flight_status(void (*fn)(char* out, size_t size)) { g_flightStatus = fn; }
 uint64_t gl_vk_packed_bytes() { return g_packedBytes; }
 // the packed bytes' parts: compressed pixels (textures' and the reload pool's), raw pixels kept for first draws,
 // raw pixels the packer has yet to compress; and the reload pool's images
@@ -4724,7 +4929,9 @@ static void present_frame(bool injected) {
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &g_swapDone[image];
     }
+    flight_note("gpu: frame %u submitted (slot %d)", gl_frame_count(), g_frame);
     vkQueueSubmit(g_queue, 1, &si, f.fence);
+    flight_note("gpu: submit replayed");
     if (show) {
         VkPresentInfoKHR pi;
         memset(&pi, 0, sizeof(pi));

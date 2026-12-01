@@ -63,6 +63,10 @@ void gl_vk_work(GlVkWork* w);
 // game's own (its log, a script's prints) to that file while it is on
 void gl_vk_serial(bool on);
 void gl_vk_serial_note(const char* line);
+// the flight recorder (gl_vk.cpp g_flight): the same lines into a ring a thread of its own writes to isaac360_flight.log
+// every 20 ms, nothing waited for; the platform's part of its status lines (the GPU's registers, threads' heartbeats)
+void gl_vk_flight(bool on);
+void gl_vk_flight_status(void (*fn)(char* out, size_t size));
 void gl_vk_next_pixels(uint32_t buf, uint32_t bytes, const std::string& key,
                        const std::shared_ptr<const std::vector<uint8_t> >& packed, bool filled, bool alpha = false);
 double gl_vk_gpu_max_reset();       // the longest frame of GPU work since the last call

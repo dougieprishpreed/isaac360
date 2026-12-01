@@ -193,6 +193,7 @@ void ThreadStarted(const char* role) {
     if (!strcmp(role, "main")) xsdk_thread_move(0);
     else if (!strcmp(role, "audio")) xsdk_thread_move(2);
     else if (!strcmp(role, "profiler") || !strcmp(role, "io")) xsdk_thread_move(5);
+    else if (!strcmp(role, "flight")) xsdk_thread_move(1);     // the game's core's twin: idle, and apart from the watchdog
     else xsdk_thread_move(2 + (__sync_fetch_and_add(&next, 1) % 2));
 }
 
@@ -223,6 +224,10 @@ void RingPut(const int16_t* stereo, int frames) {
     gWrite += (unsigned int)frames;
 }
 
+// heartbeats for the flight recorder's status lines and the stall report: the audio feeder's render frames, the
+// watchdog's 100 ms ticks, the reporter's 50 ms ones
+volatile uint32_t g_fedFrames = 0, g_watchdogTicks = 0, g_reporterTicks = 0;
+
 void* Feed(void*) {
     xsdk_thread_move(4);
     unsigned int frames = 0, starved = 0;
@@ -230,6 +235,7 @@ void* Feed(void*) {
     while (gAudioRunning) {
         float* out = 0;
         if (xsdk_audio_next_frame(100, &out) != 0 || !out) continue;
+        ++g_fedFrames;
         // a render frame takes ~235 of the mixer's frames: mix more first while the ring holds less
         while (gMixPull && Filled() < (unsigned int)(XSDK_AUDIO_FRAME_SAMPLES * gStep) + 2) {
             gMixPull(pulled, kPullFrames);
@@ -294,6 +300,19 @@ void Quit() {
     vf_drain();                         // the files the game wrote reach the drive
     recomp_log_drain();
     _exit(0);
+}
+
+// The GPU's command processor: its ring's read and write pointers (registers as xsdk's gpu_private.h maps them,
+// R500's CP_RB_RPTR and CP_RB_WPTR). The read pointer standing still under a write pointer ahead of it: the GPU stopped.
+enum { kCpRbRptr = 0x01C4, kCpRbWptr = 0x01C5 };
+uint32_t GpuRegister(uint32_t index) { return ((volatile uint32_t*)0x7FC80000)[index]; }
+
+// the flight recorder's status lines (gl_vk.cpp): the threads' heartbeats, then the GPU's ring
+void FlightStatus(char* out, size_t size) {
+    const uint32_t watchdog = g_watchdogTicks, reporter = g_reporterTicks, fed = g_fedFrames;
+    const uint32_t read = GpuRegister(kCpRbRptr), write = GpuRegister(kCpRbWptr);
+    snprintf(out, size, "heartbeats: the watchdog %u, the reporter %u, the audio feeder's frames %u; the GPU's ring read %u, "
+             "write %u", watchdog, reporter, fed, read, write);
 }
 
 // ---- stalls: no frame for 5 s or more
@@ -382,10 +401,19 @@ void StallReport(int still, uint32_t frame, int quit) {
     uint64_t opens, bytes, disk;
     vf_stats(&opens, &bytes, &disk);
     const char* step = g_mainStep;
-    StallLine("stall %d: no frame for %d ms at frame %u; heap %u MB, free %u MB, %llu opens, read %llu MB (%llu MB from "
-              "the drive)", ++g_stallReports, still, frame, guest_heap_used() >> 20, FreeMemory() >> 20,
-              (unsigned long long)opens, (unsigned long long)(bytes >> 20), (unsigned long long)(disk >> 20));
+    // first what needs nothing but memory, on the drive before anything that may wait (the kernel's memory
+    // statistics, the GPU's registers): console boots 57 and 58 froze with no report at all
+    StallLine("stall %d: no frame for %d ms at frame %u; heap %u MB, %llu opens, read %llu MB (%llu MB from the drive)",
+              ++g_stallReports, still, frame, guest_heap_used() >> 20, (unsigned long long)opens,
+              (unsigned long long)(bytes >> 20), (unsigned long long)(disk >> 20));
     StallLine("  the game's thread in host code: %s", step ? step : "nothing marked (game code, or a shim below)");
+    StallLine("  heartbeats: the watchdog %u, the reporter %u, the audio feeder's frames %u", g_watchdogTicks,
+              g_reporterTicks, g_fedFrames);
+    StallSync();
+    StallLine("  the GPU's ring: read %u, write %u", GpuRegister(kCpRbRptr), GpuRegister(kCpRbWptr));
+    StallSync();
+    StallLine("  free memory %u MB", FreeMemory() >> 20);
+    StallSync();
     g_stallLineCount = 0;
     recomp_sample_threads(StallThreadLine);
     char locks[400];
@@ -419,6 +447,7 @@ void* Reporter(void*) {
     for (;;) {
         timespec ts = {0, 50000000};
         nanosleep(&ts, 0);
+        ++g_reporterTicks;
         const uint32_t ask = g_reportAsk.load();
         if (ask == done) continue;
         done = ask;
@@ -479,9 +508,12 @@ void* Watchdog(void*) {
         }
         // a game that doesn't reach its frame's end (loading, stuck) goes anyway
         if (g_quitRequested.load() && ++quitWaited > 30) EndTitle(still, gl_frame_count(), -1, 0);
-        gl_note_free_memory(FreeMemory());           // the frame lines' lowest free memory, loads included
+        ++g_watchdogTicks;
         uint32_t f = gl_frame_count();
         if (f != last || guide) {                    // the Guide open: the game may wait for it
+            // the frame lines' lowest free memory, loads included; not while frames stop, so a stall never waits here
+            // on the kernel's memory statistics
+            gl_note_free_memory(FreeMemory());
             last = f;
             still = 0;
             continue;
@@ -555,6 +587,7 @@ void* GameMain(void*) {
     g_hostHeapBytes = HostHeapBytes;
     g_hostHeapParts = HostHeapParts;
     g_hostQuit = Quit;
+    gl_vk_flight_status(FlightStatus);
     if (ReserveTake() < 0) recomp_log("memory: no memory for the emergency reserve at start-up");
     {
         // the title's address space (767 MB): newlib's heap's share (big_alloc.c's sbrk), the guest's, the rest

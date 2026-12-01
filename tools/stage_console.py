@@ -26,8 +26,8 @@ itself for ~8 minutes: Exits and Continues where a room's top wall went missing,
 mass deaths, then the title screen) to an overlay copy of the game's resources/scripts/main.lua in save/overlay;
 staging without any removes that copy. --targeted-test also adds the lines ISAAC360_TRACE_LOADS=40 and ISAAC360_SHOT_TARGETS=rooms to
 isaac360_args.txt (each Continue's load frame's passes and draws in the log, the room's targets with its pictures),
-and ISAAC360_PROFILE=slow (the slow frames' profile: mass deaths' spawns), which staging without it takes out, as it does the old
-ISAAC360_ALLOC_SITES=1.
+which staging without it takes out, as it does the old ISAAC360_PROFILE=slow (it replaced the first line's room
+profiles, each heavy room's own, with the slow frames' alone) and ISAAC360_ALLOC_SITES=1.
 Players get the same folder from tools/convert/360convert.py (360convert.exe) and their own default.xex.
 
 Copy the output folder to the console's drive and start default.xex from the dashboard of a console that runs
@@ -165,7 +165,7 @@ def main():
     set_arg_line(args_file, 'ISAAC360_TRACE_LOADS=12', False)
     set_arg_line(args_file, 'ISAAC360_TRACE_LOADS=40', args.targeted_test)
     set_arg_line(args_file, 'ISAAC360_SHOT_TARGETS=rooms', args.targeted_test)
-    set_arg_line(args_file, 'ISAAC360_PROFILE=slow', args.targeted_test)   # the slow frames' samples (spawns)
+    set_arg_line(args_file, 'ISAAC360_PROFILE=slow', False)   # it overrode ISAAC360_PROFILE=room: no room profiles
     with open(os.path.join(args.out, 'README.txt'), 'w', newline='\r\n') as f:
         f.write(README)
     print('staged', os.path.abspath(args.out))

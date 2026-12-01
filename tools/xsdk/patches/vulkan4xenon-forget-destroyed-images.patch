@@ -1,0 +1,32 @@
+diff --git a/src/image.c b/src/image.c
+index 220716a..d8daed1 100644
+--- a/src/image.c
++++ b/src/image.c
+@@ -216,8 +216,27 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateImage(
+ 	return VK_SUCCESS;
+ }
+ 
++// The queue's eDRAM parts name their images by address, so a part left naming a destroyed image would tell an image
++// made later at the same address that eDRAM holds its contents, and a pass loading it would draw over the old
++// image's pixels instead (isaac360: rooms' targets made again after a Continue). They're forgotten with the image;
++// an image is destroyed once the submissions that used it are done, which leave no part unresolved.
++static void forget_parts(struct VkQueue_T *queue, const Image *image)
++{
++	for (uint32_t i = 0; i < V4X_EDRAM_COLORS; i++) {
++		if (queue->colors[i].image == image)
++			queue->colors[i] = (EdramPart){ .contents = EDRAM_UNKNOWN };
++	}
++	for (uint32_t i = 0; i < V4X_EDRAM_DEPTHS; i++) {
++		if (queue->depths[i].image == image)
++			queue->depths[i] = (EdramPart){ .contents = EDRAM_UNKNOWN };
++	}
++}
++
+ VKAPI_ATTR void VKAPI_CALL vkDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks *pAllocator)
+ {
++	const Image *const object = v4x_object(image);
++	if (object && device)
++		forget_parts(&device->queue, object);
+ 	v4x_host_free(v4x_host_device_allocator(device, pAllocator), v4x_object(image));
+ }
+ 
