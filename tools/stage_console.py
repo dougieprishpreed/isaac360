@@ -15,7 +15,8 @@ everything), and the game's runtime DLLs rebased (tools/recomp/rebase.py). Layou
                          the environment, e.g. ISAAC360_SHOTS=600,1200 for screenshots beside the XEX)
 
     py -3 tools/stage_console.py [--xex build/console/recomp/default.xex] [--out build/console/isaac360]
-                                 [--ending-test] [--effects-test] [--room-test] [--targeted-test]
+                                 [--ending-test] [--effects-test] [--room-test] [--targeted-test] [--stress-test]
+                                 [--release-args]
 
 --ending-test adds tools/ending_test.lua (the player takes no damage) and --effects-test tools/effects_test.lua (each
 new run starts with a tour of the screen effects), --room-test tools/room_test.lua (a new run on Hard visits the
@@ -23,7 +24,11 @@ Depths' room 420 three times: as it is, without its Nulls, without its fireplace
 Dross, the Burning Basement and the Flooded Caves, and a room of Gapers with a pill's bloom, Mama Mega!, Retro Vision
 and Wavy Cap), --targeted-test tools/targeted_test.lua (a new run on Hard, restarted on the seed GXX8 62M6, plays
 itself for ~8 minutes: Exits and Continues where a room's top wall went missing, Downpour's boss, Hush's later phases,
-mass deaths, then the title screen) to an overlay copy of the game's resources/scripts/main.lua in save/overlay;
+mass deaths, then the title screen), --stress-test tools/stress_test.lua (a new run, Normal or Hard, on the same
+seed: ~6 minutes of the builds and rooms veteran players find slow, lasers, tear storms, splitting tears, bombs,
+familiars, crowded rooms, Downpour's rain and the Secret Exit, each 10 s with its own audit line, samples, GPU trace
+and picture; isaac360_args.txt gets --save save_stress, a fresh save of its own, and ISAAC360_PROFILE=room) to an
+overlay copy of the game's resources/scripts/main.lua in save/overlay (the stress test's in save_stress/overlay);
 staging without any removes that copy. --targeted-test also adds the line ISAAC360_TRACE_LOADS=40 to isaac360_args.txt
 (each Continue's load frame's passes and draws in the log), which staging without it takes out, as it does the old
 ISAAC360_SHOT_TARGETS=rooms (the rooms' targets' pictures held a frame ~2.5 s on the console), ISAAC360_PROFILE=slow
@@ -106,23 +111,29 @@ TEST_MARKS = (b'-- isaac360 ending test', b'-- isaac360 effects test', b'-- isaa
               b'-- isaac360 room test', b'-- isaac360 stress test', b'-- isaac360 targeted test')
 
 
-def stage_test_scripts(out, ending, effects, room=False, targeted=False):
+STRESS_SAVE = 'save_stress'
+
+
+def stage_test_scripts(out, ending, effects, room=False, targeted=False, stress=False):
     """The test scripts asked for (tools/ending_test.lua, tools/effects_test.lua) on the game's main.lua in the save
-    overlay (read before the game's own), or no overlay copy when neither is."""
-    path = os.path.join(out, 'save', 'overlay', 'resources', 'scripts', 'main.lua')
+    overlay (read before the game's own), or no overlay copy when neither is. The stress test's go to its own save
+    folder (STRESS_SAVE, isaac360_args.txt's --save): the items its script gives never reach the player's saves."""
     scripts = [name for name, on in (('ending_test.lua', ending), ('effects_test.lua', effects), ('room_test.lua', room),
-                                     ('targeted_test.lua', targeted))
+                                     ('targeted_test.lua', targeted), ('stress_test.lua', stress))
                if on]
-    if scripts:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, 'wb') as f:
-            f.write(open(os.path.join(GAME, 'resources', 'scripts', 'main.lua'), 'rb').read())
-            for name in scripts:
-                f.write(b'\n\n' + open(os.path.join(ROOT, 'tools', name), 'rb').read())
-        print('test scripts: %s (%s)' % (', '.join(scripts), path))
-    elif os.path.isfile(path) and any(m in open(path, 'rb').read() for m in TEST_MARKS):
-        os.remove(path)
-        print('test scripts removed')
+    used = STRESS_SAVE if stress else 'save'
+    for save in ('save', STRESS_SAVE):
+        path = os.path.join(out, save, 'overlay', 'resources', 'scripts', 'main.lua')
+        if scripts and save == used:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'wb') as f:
+                f.write(open(os.path.join(GAME, 'resources', 'scripts', 'main.lua'), 'rb').read())
+                for name in scripts:
+                    f.write(b'\n\n' + open(os.path.join(ROOT, 'tools', name), 'rb').read())
+            print('test scripts: %s (%s)' % (', '.join(scripts), path))
+        elif os.path.isfile(path) and any(m in open(path, 'rb').read() for m in TEST_MARKS):
+            os.remove(path)
+            print('test scripts removed (%s)' % save)
 
 
 def main():
@@ -135,17 +146,27 @@ def main():
     ap.add_argument('--room-test', action='store_true',
                     help="a new run on Hard visits busy rooms with and without effects, ~3 minutes "
                          "(tools/room_test.lua)")
+    ap.add_argument('--stress-test', action='store_true',
+                    help='a new run (Normal or Hard) plays ~6 minutes of laser, tear, bomb and familiar builds, '
+                         "crowded rooms, Downpour's rain and the Secret Exit, each with its own audit line "
+                         '(tools/stress_test.lua)')
     ap.add_argument('--targeted-test', action='store_true',
                     help='a new run on Hard (seed GXX8 62M6) plays itself for ~8 minutes: Continues where walls went '
                          "missing, Downpour's boss, Hush, mass deaths, the title screen (tools/targeted_test.lua)")
     ap.add_argument('--release-args', action='store_true',
                     help='isaac360_args.txt as players get it, --mem 320 alone, a test script staged or not (a test '
                          'run at release settings: no profiles, traces or extra logging)')
+    ap.add_argument('--no-game', action='store_true',
+                    help="game/ left as it is (a player's copy made by 360convert): default.xex, the DLLs, the test "
+                         'scripts and isaac360_args.txt alone')
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    count, copied, total = stage_game(args.out)
-    print('game/: %d files, %.1f MB (%d copied)' % (count, total / 1048576.0, copied))
-    stage_image_pack(args.out)
+    if args.no_game:
+        print('game/: left as it is')
+    else:
+        count, copied, total = stage_game(args.out)
+        print('game/: %d files, %.1f MB (%d copied)' % (count, total / 1048576.0, copied))
+        stage_image_pack(args.out)
     for dll in ('lua5.3.3r.dll', 'msvcp140.dll'):
         src = os.path.join(DLLS, dll)
         if not os.path.isfile(src):
@@ -160,7 +181,7 @@ def main():
     if os.path.isdir(licenses):
         shutil.copytree(licenses, os.path.join(args.out, 'licenses'), dirs_exist_ok=True)
     os.makedirs(os.path.join(args.out, 'save'), exist_ok=True)
-    stage_test_scripts(args.out, args.ending_test, args.effects_test, args.room_test, args.targeted_test)
+    stage_test_scripts(args.out, args.ending_test, args.effects_test, args.room_test, args.targeted_test, args.stress_test)
     args_file = os.path.join(args.out, 'isaac360_args.txt')
     if args.release_args:
         with open(args_file, 'w', newline='\r\n') as f:
@@ -175,6 +196,10 @@ def main():
     # the rooms' targets' pictures (the missing wall, found in boot 60's load traces) held a test's frame ~2.5 s
     set_arg_line(args_file, 'ISAAC360_SHOT_TARGETS=rooms', False)
     set_arg_line(args_file, 'ISAAC360_PROFILE=slow', False)   # it overrode ISAAC360_PROFILE=room: no room profiles
+    # the stress test: its own fresh save, and each scenario's samples and GPU trace (ISAAC360_PROFILE=room)
+    set_arg_line(args_file, '--save ' + STRESS_SAVE, args.stress_test)
+    if args.stress_test and not args.release_args:
+        set_arg_line(args_file, 'ISAAC360_PROFILE=room', True)
     with open(os.path.join(args.out, 'README.txt'), 'w', newline='\r\n') as f:
         f.write(README)
     print('staged', os.path.abspath(args.out))

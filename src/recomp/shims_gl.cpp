@@ -508,6 +508,8 @@ struct AuditWindow {
     double work, workMax, gpu, gpuMax;
     uint32_t workMaxFrame, gpuMaxFrame;
     uint32_t over3, over6;                          // frames of game work over 2.8 and 5.6 ms
+    double wall;                                    // the frames' own time (the game's part and the present), ms
+    uint32_t over17, over34;                        // frames longer than a 60 Hz and a 30 Hz refresh
     double fillSprite, fillPlain, fillOther, fillMax;   // pixels; fillMax: the most sprite pixels in a frame
     uint32_t fillMaxFrame;
     uint32_t pipes;                                 // pipelines made, and their ms
@@ -522,14 +524,33 @@ static void log_audit() {
     AuditWindow& a = g_audit;
     recomp_log("audit %s: %u frames; game work %.2f ms a frame, worst %.2f (frame %u), %u over 2.8 ms, %u over 5.6; the "
                "GPU's %.2f, worst %.2f (frame %u); fill %.2f + %.2f plain + %.2f other Mpx a frame, sprites (both) at "
-               "most %.2f (frame %u); %u pipelines made in %.1f ms", a.what.c_str(), a.frames, a.work / a.frames,
+               "most %.2f (frame %u); %u pipelines made in %.1f ms; %.2f s shown at %.1f fps, %u frames over 17.5 ms, %u "
+               "over 34", a.what.c_str(), a.frames, a.work / a.frames,
                a.workMax, a.workMaxFrame, a.over3, a.over6, a.gpuFrames ? a.gpu / a.gpuFrames : 0.0, a.gpuMax,
                a.gpuMaxFrame, a.fillSprite / a.frames / 1e6, a.fillPlain / a.frames / 1e6, a.fillOther / a.frames / 1e6,
-               a.fillMax / 1e6, a.fillMaxFrame, a.pipes, a.pipeMs);
+               a.fillMax / 1e6, a.fillMaxFrame, a.pipes, a.pipeMs, a.wall / 1000.0,
+               a.wall > 0 ? a.frames * 1000.0 / a.wall : 0.0, a.over17, a.over34);
 }
 
+// A stress test (tools/stress_test.lua) closes each scenario's window with "audit: between". With ISAAC360_PROFILE=room
+// the scenario then gets its own samples (cleared as it starts, logged as it ends) and a GPU trace of the next frame,
+// outside every measured window.
 void gl_audit_mark(const char* what) {
     log_audit();
+    const bool between = !strncmp(what, "between", 7);
+    const bool closing = between && g_auditOn && g_audit.what != "between";
+    if (recomp_profile_by_room()) {
+        if (closing) {
+            recomp_log("audit %s: its samples", g_audit.what.c_str());
+            recomp_profile_dump(log_line);
+        } else if (!between && (!g_auditOn || g_audit.what == "between")) {
+            recomp_profile_clear();
+        }
+        if (closing && gl_vk_enabled()) {
+            recomp_log("audit %s: the next GPU trace is its", g_audit.what.c_str());
+            gl_vk_gpu_trace_next();
+        }
+    }
     g_audit = AuditWindow();
     g_audit.what = what;
     while (!g_audit.what.empty() && (g_audit.what.back() == '\n' || g_audit.what.back() == '\r')) g_audit.what.pop_back();
@@ -538,11 +559,14 @@ void gl_audit_mark(const char* what) {
     g_auditOn = true;
 }
 
-static void audit_frame(double work) {
+static void audit_frame(double work, double frameMs) {
     if (!g_auditOn) return;
     AuditWindow& a = g_audit;
     ++a.frames;
     a.work += work;
+    a.wall += frameMs;
+    if (frameMs > 17.5) ++a.over17;
+    if (frameMs > 34.0) ++a.over34;
     if (work > a.workMax) {
         a.workMax = work;
         a.workMaxFrame = g_frames;
@@ -871,7 +895,7 @@ static void present_and_log() {
         recomp_count_frame(game - slept);
         log_slow_frame(game, present);
         room_frame(game + present, game, present, slept);
-        audit_frame(game - slept);
+        audit_frame(game - slept, game + present);
     }
     ++g_frames;
     video_precache_clamp();

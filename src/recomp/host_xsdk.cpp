@@ -572,6 +572,8 @@ void* GameMain(void*) {
     for (size_t i = 0; i < args.size(); ++i) {
         size_t eq = args[i].find('=');
         if (args[i] == "--mem" && i + 1 < args.size()) cfg.memSize = (uint32_t)atoi(args[++i].c_str()) << 20;
+        // --save DIR: another save folder (the stress test's save_stress: a fresh save, the player's own untouched)
+        else if (args[i] == "--save" && i + 1 < args.size()) cfg.saveDir = args[++i];
         else if (eq != std::string::npos && eq > 0) setenv(args[i].substr(0, eq).c_str(), args[i].c_str() + eq + 1, 1);
     }
     // newlib's heap by call site until frame 3 (big_alloc.c), logged at frame 3 and later (shims_gl.cpp)
@@ -579,7 +581,7 @@ void* GameMain(void*) {
         spire_alloc_sites_start();
         g_hostAllocSites = spire_alloc_sites_dump;
     }
-    mkdir("save", 0777);
+    mkdir(cfg.saveDir.c_str(), 0777);
     // The game lays out for a 960x540 picture, as on a PC at 1920x1080, which it draws there with each pixel doubled:
     // at 1280x720 it takes its small-screen HUD (larger outlined icons) and scales an 852x480 picture by 1.5 into
     // uneven pixels. A 960x540 window gets the 1080p layout without the 1080p frame (8 MB, and targets past eDRAM

@@ -216,9 +216,24 @@ void shims_input_register() {
 // (as ISAAC360_PAD's) and the frames to hold them, or w and frames to wait, from the next presented frame on, beside
 // the pad's own input. The game's Lua runs only in a run, so a script queues the whole way out to the menu and back
 // (pause, Exit, Continue) before it leaves; presented frames, not time, so a long load counts as one frame.
+// "clear" lets go of every press still queued (the stress test's held fire). Logged the first 8 times and each 100th;
+// the stress test's charged weapons press several times a second.
 void shims_pad_macro(const char* steps) {
     current_pad();                                  // ISAAC360_PAD parsed first, so the macro adds to it
     std::lock_guard<std::mutex> l(g_scriptLock);
+    static uint32_t macros = 0;
+    const bool logged = macros < 8 || macros % 100 == 0;
+    ++macros;
+    if (!strncmp(steps, "clear", 5)) {
+        // ended rather than dropped: an empty script would leave the pad unplugged on a PC without one (a pause)
+        uint32_t now = gl_frame_count();
+        for (size_t i = 0; i < g_script.size(); ++i) {
+            if (g_script[i].last > now) g_script[i].last = now;
+            if (g_script[i].first > now) g_script[i].first = now;
+        }
+        if (logged) recomp_log("pad: a test script let go of its presses at frame %u", gl_frame_count());
+        return;
+    }
     uint32_t t = gl_frame_count() + 1;
     for (const char* p = steps; *p;) {
         while (*p == ' ') ++p;
@@ -238,5 +253,5 @@ void shims_pad_macro(const char* steps) {
         }
         t += n;
     }
-    recomp_log("pad: a test script's presses from frame %u to %u: %s", gl_frame_count() + 1, t, steps);
+    if (logged) recomp_log("pad: a test script's presses from frame %u to %u: %s", gl_frame_count() + 1, t, steps);
 }
