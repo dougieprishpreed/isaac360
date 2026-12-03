@@ -1541,6 +1541,7 @@ static void profile_thread(void*) {
 
 static bool g_countSlow;
 static bool g_countMark = false;                   // ISAAC360_COUNT_CALLS=mark (recomp_count_mark)
+static bool g_countIncl = false;                   // ISAAC360_COUNT_INCL=1: inclusive counts (count_incl)
 static bool g_countOn = false;
 void recomp_profile_start() {
 #if defined(_WIN32)
@@ -1548,6 +1549,7 @@ void recomp_profile_start() {
     x86_counting = counting && (atoi(counting) != 0 || !strcmp(counting, "slow") || !strcmp(counting, "mark"));
     g_countMark = counting && !strcmp(counting, "mark");
     g_countSlow = counting && (!strcmp(counting, "slow") || g_countMark);
+    g_countIncl = getenv("ISAAC360_COUNT_INCL") && atoi(getenv("ISAAC360_COUNT_INCL")) != 0;
 #endif
     const char* mode = getenv("ISAAC360_PROFILE");
     if (!mode) return;
@@ -1692,9 +1694,35 @@ static void count_into(CallCount* table, uint32_t fn, uint32_t add, std::vector<
 // ISAAC360_COUNT_CALLS=mark: the slow mode between a Lua script's marks, "count: on" and "count: off"
 // (recomp_count_mark), each window's totals logged at its end: one door's calls, apart from the start-up loads
 
+// ISAAC360_COUNT_INCL=1 (with =mark): each function's calls with all it calls ("incl" lines), from a shadow stack of
+// the entries' guest esp: an entry pops the frames at or below its esp (they returned) and counts once for each
+// function on the stack. What a game system costs in all, as the console's time follows the translated calls.
+static CallCount g_inclCalls[kCountSlots];
+struct ShadowFrame {
+    uint32_t fn, esp;
+};
+static ShadowFrame g_shadow[1024];
+static int g_shadowDepth = 0;
+
+static void count_incl(X86* c, uint32_t fn) {
+    const uint32_t esp = c->r[4];
+    while (g_shadowDepth && g_shadow[g_shadowDepth - 1].esp <= esp) --g_shadowDepth;
+    if (g_shadowDepth < 1024) {
+        g_shadow[g_shadowDepth].fn = fn;
+        g_shadow[g_shadowDepth].esp = esp;
+        ++g_shadowDepth;
+    }
+    for (int i = 0; i < g_shadowDepth; ++i) {
+        bool again = false;                         // a recursive function counts once a call
+        for (int j = 0; j < i && !again; ++j) again = g_shadow[j].fn == g_shadow[i].fn;
+        if (!again) count_into(g_inclCalls, g_shadow[i].fn, 1, 0);
+    }
+}
+
 extern "C" void x86_count_enter(X86* c, uint32_t fn) {
     if (!recomp_is_main_cpu(c)) return;
     if (g_countMark && !g_countOn) return;
+    if (g_countIncl) count_incl(c, fn);
     if (g_countSlow) {
         ++g_frameCalled;
         count_into(g_frameCalls, fn, 1, &g_frameUsed);
@@ -1712,6 +1740,19 @@ void recomp_count_mark(bool on, void (*line)(const char*)) {
     if (on) return;
     recomp_count_dump(1, line);
     memset(g_callCounts, 0, sizeof(g_callCounts));
+    if (g_countIncl) {
+        std::vector<std::pair<uint32_t, uint32_t> > top;
+        for (uint32_t i = 0; i < kCountSlots; ++i)
+            if (g_inclCalls[i].fn) top.push_back(std::make_pair(g_inclCalls[i].n, g_inclCalls[i].fn));
+        std::sort(top.rbegin(), top.rend());
+        char buf[160];
+        for (size_t i = 0; i < top.size() && i < 150; ++i) {
+            snprintf(buf, sizeof(buf), "calls: incl %10u F_%x", top[i].first, top[i].second);
+            line(buf);
+        }
+        memset(g_inclCalls, 0, sizeof(g_inclCalls));
+        g_shadowDepth = 0;
+    }
     g_countedCalls = g_countedIndirect = g_countedImports = 0;
     g_slowCounted = 0;
 }

@@ -102,6 +102,30 @@ PATCHES = {
 # ~4,700 call sites tests the cookie inline and calls it only on a mismatch (a busy room's frame made ~2,400 such
 # calls, each a translated call for a compare)
 COOKIE_CHECK, COOKIE = 0xaef12b, 0xbf93b4
+# The C runtime's floor and ceil (double on the stack, result on the x87 stack), called directly or through their
+# thunks: inline, as their shims compute them (shims_crt.cpp s_floor/s_ceil), with no call. Each import call went
+# through the thunk's translated function, x86_import, the shim and back, its argument and result through memory
+# just written (~0.5 us on the console); the stress test's Trisagion made ~8,000 floor calls a frame.
+# ISAAC360_INLINE_MATH=0 keeps the calls.
+# The stress test's most called functions (tools/recomp/inline_hot.txt, from tools/perf/inline_hot.py): those that
+# are small leaves (no call of any kind, not hooked or opaque, at most INLINE_MAX instructions) are also written as
+# always-inline copies (out/inline.h, F_x_fi), which their direct callers use. A call made ~45-50 ns on the console
+# before its callee's first instruction, and its arguments, pushed just before, were read back at once (a stall
+# each); inlined, GCC forwards them (the CPU state's pointer is restrict, see X86_RESTRICT, so its stores no longer
+# hide guest memory's). ISAAC360_INLINE_LEAVES=0: no copies.
+INLINE_MAX = 64
+INLINE_HOT = set()
+if os.environ.get('ISAAC360_INLINE_LEAVES', '1') != '0':
+    _hot = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'inline_hot.txt')
+    if os.path.exists(_hot):
+        for _line in open(_hot):
+            _line = _line.split('#', 1)[0].split()
+            if _line:
+                INLINE_HOT.add(int(_line[0], 16))
+INLINE_MATH = {} if os.environ.get('ISAAC360_INLINE_MATH', '1') == '0' else {
+    'floor': 'X87_PUSH(c,floor(Q2D(RD64(esp))));',
+    'ceil': 'X87_PUSH(c,ceil(Q2D(RD64(esp))));',
+}
 # HOST_V175's entries at their Repentance+ addresses (game_addrs.h has the runtime's own): each function compared with
 # v1.7.5's (the same code but for register choices and its callees' addresses; the Mutex's ready flag is now bit 0)
 HOST = {
@@ -142,6 +166,8 @@ HOST = {
     # a sprite layer quad's corners scaled and rotated about an origin (shims_rplus.cpp): ~1,400 each a frame in Hush
     0xa10950: 'hle_quad_scale',               # this ecx, the origin, the scale; ret 8
     0xa10760: 'hle_quad_rotate',              # this ecx, the origin, the angle in xmm2; ret 4
+    0x4098a0: 'hle_layer_geometry',            # a sprite layer's crop corners (shims_rplus.cpp)
+    0x409cb0: 'hle_layer_quad',                # a sprite layer's screen quad (shims_rplus.cpp)
     # float helpers the gibs and Hush call thousands of times a frame (shims_rplus.cpp; all xmm0 in, ret)
     0x41d520: 'hle_sin_wrap',                 # sin of xmm0's float through the CRT's SSE2 sin
     0x41d540: 'hle_cos_wrap',                 # and cos
@@ -890,8 +916,9 @@ class Fn:
                 fill = ''.join('%s=c->r[%d];' % (NAMES8[i], i) for i in range(8)
                                if site[2] >> i & 1 and i not in (0, 4))
                 fill = ('eax=(uint32_t)r_;' if site[2] & 1 else '') + 'esp=(uint32_t)(r_>>32);' + fill
-            return 'esp-=4;WR32(esp,0x%xu);%s%s{uint64_t r_=%s_f(c,ecx,esp);%s}%s' % (
-                ret, spill_of(site, True), self.xspill(reach), name, fill, self.xfill(va, reach))
+            fname = name + ('_fi' if target in self.tr.inline else '_f')
+            return 'esp-=4;WR32(esp,0x%xu);%s%s{uint64_t r_=%s(c,ecx,esp);%s}%s' % (
+                ret, spill_of(site, True), self.xspill(reach), fname, fill, self.xfill(va, reach))
         return 'esp-=4;WR32(esp,0x%xu);%s%s%s(c);%s%s' % (ret, spill_of(site, True), self.xspill(reach), name,
                                                           fill_of(site, va), self.xfill(va, reach))
 
@@ -959,6 +986,13 @@ class Fn:
                 E('{X86Jmp* j_=x86_setjmp_at(c,RD32(esp),esp,0x%xu,ebx,ebp,esi,edi);if(setjmp(j_->host)){'
                   'eax=j_->value;ebx=j_->ebx;ebp=j_->ebp;esi=j_->esi;edi=j_->edi;esp=j_->esp;}else eax=0;}'
                   ' /* setjmp */' % ret)
+                return
+            math = (tr.inline_math_of_thunk(ins.near_branch_target) if direct else
+                    tr.inline_math_of_slot(ins.memory_displacement & 0xffffffff) if iat else None)
+            if math and not TAG:
+                # cdecl: the argument stays where the caller pushed it, the result goes on the x87 stack; nothing
+                # else changes, so no registers go through the CPU state
+                E('%s /* %s, inline */' % (INLINE_MATH[math], math))
                 return
             if direct:
                 E(self.call_direct(va, ins, ins.near_branch_target))
@@ -1976,7 +2010,7 @@ class Fn:
             # a hook reads and writes the CPU state: ecx and esp go there first, and come back if it declined
             hook = ('c->r[1]=ecx;c->r[4]=esp;if(%s(c))return X86_CRV(c);ecx=c->r[1];esp=c->r[4];\n' % host
                     if host else '')
-            src = pre + 'uint64_t %s_f(X86* c,uint32_t ecx,uint32_t esp){%sREGSF();X86_ENTER(c,0x%xu);%s\n%s%s%s\n' \
+            src = pre + 'uint64_t %s_f(X86* X86_RESTRICT c,uint32_t ecx,uint32_t esp){%sREGSF();X86_ENTER(c,0x%xu);%s\n%s%s%s\n' \
                         'return X86_CRV(c);\n}\n' % (name, hook, self.start, self.xdecls(), keep, entry,
                                                      '\n'.join(lines))
             src += 'void %s(X86* c){%s_f(c,c->r[1],c->r[4]);}\n' % (name, name)
@@ -2048,6 +2082,7 @@ class Translator:
         self.table_bytes = set(p.get('table_bytes', []))
         self.code = self.img.data[self.text_lo - self.img.base:self.text_hi - self.img.base]
         self.rf = None
+        self.inline = set()                         # functions whose direct calls use their inline copy (F_x_fi)
         self.fns = {}
 
     def in_text(self, va):
@@ -2059,6 +2094,21 @@ class Translator:
 
     def func_name(self, va):
         return 'F_%x' % va if va in self.funcs else None
+
+    def inline_math_of_slot(self, slot):
+        """The INLINE_MATH name of the import in an IAT slot, or None."""
+        name = self.imports.get(slot, '').split('!')[-1]
+        return name if name in INLINE_MATH else None
+
+    def inline_math_of_thunk(self, va):
+        """The INLINE_MATH name of the import a thunk (jmp [slot]) at va jumps to, or None."""
+        if not INLINE_MATH or not self.in_text(va):
+            return None
+        ins = self.decode(va)
+        if (ins.mnemonic != M.JMP or ins.op0_kind != OK.MEMORY or ins.memory_base != R.NONE or
+                ins.memory_index != R.NONE):
+            return None
+        return self.inline_math_of_slot(ins.memory_displacement & 0xffffffff)
 
     def is_setjmp_import(self, slot):
         return self.imports.get(slot, '').split('!')[-1] in ('_setjmp3', '_setjmp')
@@ -2118,6 +2168,15 @@ PRELUDE = '''#include "x86.h"
 #ifndef X86_ENTER
 #define X86_ENTER(c, a) ((void)0)
 #endif
+/* the CPU state is host memory, never guest memory: its stores and guest memory's are told apart (translate.py) */
+#ifndef X86_RESTRICT
+#define X86_RESTRICT __restrict
+#endif
+#if defined(_MSC_VER) && !defined(__clang__)
+#define X86_INLINE static __forceinline
+#else
+#define X86_INLINE static inline __attribute__((always_inline))
+#endif
 #define REGSF() uint8_t* const mem_=g_mem;(void)mem_;uint32_t eax=c->r[0],edx=c->r[2],ebx=c->r[3],ebp=c->r[5],esi=c->r[6],edi=c->r[7];\\
     uint8_t cf=c->cf,pf=c->pf,af=c->af,zf=c->zf,sf=c->sf,of=c->of;(void)cf;(void)pf;(void)af;(void)zf;(void)sf;(void)of
 #define X86_RV(a, s) (((uint64_t)(uint32_t)(s) << 32) | x86_zext32(a))
@@ -2167,6 +2226,14 @@ def main():
     steps = rf.run()
     tr.rf = rf
     tr.compute_xmm_reach()
+    if FAST and not TAG:
+        for st in INLINE_HOT:
+            f = rf.flows.get(st)
+            if (f is not None and f.leaf and not f.opaque and not f.hooked and not f.seh and not f.capture and
+                    st not in HOST and st not in TRACE and len(tr.fns[st].order) <= INLINE_MAX):
+                tr.inline.add(st)
+        print('inline copies: %d of the %d hot functions are small leaves' % (len(tr.inline), len(INLINE_HOT)),
+              file=sys.stderr)
     kinds = {int(k, 16): v.get('kind') for k, v in tr.p['functions'].items()}
     odd = rf.report(kinds)
     print('register flow: %d steps; %d address-taken functions read or change past eax/ecx/edx or read flags'
@@ -2185,7 +2252,7 @@ def main():
         if not chunk:
             return
         path = os.path.join(OUT, 'f%03d.c' % nfile)
-        text = (PRELUDE + '#include "decls.h"\n' + lanes(''.join(chunk))).encode()
+        text = (PRELUDE + '#include "decls.h"\n#include "inline.h"\n' + lanes(''.join(chunk))).encode()
         # unchanged files keep their time stamps, so the build recompiles only what changed
         if not os.path.exists(path) or open(path, 'rb').read() != text:
             with open(path, 'wb') as fp:
@@ -2199,9 +2266,16 @@ def main():
         for st, extra_in, extra_cl, fin in odd:
             fp.write('F_%x %s: reads %s, changes %s, flags in %x\n' % (
                 st, kinds.get(st), regflow.mask_names(extra_in) or '-', regflow.mask_names(extra_cl) or '-', fin))
+    inline_src = {}
     for i, s in enumerate(starts):
         src, unh = tr.fns[s].translate()
         total.update(unh)
+        if s in tr.inline:
+            head = 'uint64_t F_%x_f(X86* X86_RESTRICT c,uint32_t ecx,uint32_t esp){' % s
+            end = src.index('\nvoid F_%x(X86* c){' % s)
+            assert src.startswith(head), 'F_%x: no inline copy' % s
+            inline_src[s] = 'X86_INLINE uint64_t F_%x_fi(X86* X86_RESTRICT c,uint32_t ecx,uint32_t esp){' % s + \
+                src[len(head):end + 1]
         chunk.append(src)
         decls.append('void F_%x(X86* c);' % s)
         if len(chunk) >= args.per_file:
@@ -2213,6 +2287,11 @@ def main():
     for name in os.listdir(OUT):
         if name.startswith('f') and name.endswith('.c') and name[1:-2].isdigit() and int(name[1:-2]) >= nfile:
             os.remove(os.path.join(OUT, name))
+    text = '#pragma once\n' + lanes(''.join(inline_src[s] for s in sorted(inline_src)))
+    path = os.path.join(OUT, 'inline.h')
+    if not os.path.exists(path) or open(path, encoding='utf-8').read() != text:
+        with open(path, 'w', newline='\n') as fp:
+            fp.write(text)
     with open(os.path.join(OUT, 'decls.h'), 'w', newline='\n') as fp:
         fp.write('#pragma once\n' + '\n'.join('void F_%x(X86* c);' % s for s in sorted(tr.funcs)) + '\n')
         if FAST:

@@ -831,6 +831,9 @@ namespace {
 const bool g_quadCheck = getenv("ISAAC360_SPRITE_HOOK_CHECK") && atoi(getenv("ISAAC360_SPRITE_HOOK_CHECK")) != 0;
 bool g_quadInCheck = false;
 uint64_t g_quadChecked = 0, g_quadDiffer = 0;
+// a layer hook's check is running the game's F_4098a0/F_409cb0 (hle_layer_*): the quad hooks inside it compute as
+// in play, without a check of their own (whose call of the game's code would change the registers compared)
+bool g_layerInCheck = false;
 
 // the game's own transform (args below the caller's stack), then its corners against the host's (out)
 void quad_check(X86* c, const char* what, uint32_t fn, uint32_t q, uint32_t esp, const uint32_t* args, int nargs,
@@ -874,7 +877,7 @@ extern "C" int hle_quad_scale(X86* c) {
             out[i + 1] = y + oy;
         }
     }
-    if (g_quadCheck) {
+    if (g_quadCheck && !g_layerInCheck) {
         const uint32_t args[2] = {origin, scale};
         quad_check(c, "scale", 0xa10950, q, esp, args, 2, out);
     } else {
@@ -905,7 +908,7 @@ extern "C" int hle_quad_rotate(X86* c) {
             out[i + 1] = ry + oy;
         }
     }
-    if (g_quadCheck) {
+    if (g_quadCheck && !g_layerInCheck) {
         const uint32_t args[1] = {origin};
         quad_check(c, "rotate", 0xa10760, q, esp, args, 1, out);
     } else {
@@ -914,6 +917,382 @@ extern "C" int hle_quad_rotate(X86* c) {
     c->r[0] = q;
     c->r[1] = q;
     c->r[4] = esp + 8;
+    return 1;
+}
+
+
+// The rest of a sprite layer's quad, natively: F_4098a0 (its crop corners: the frame's rectangle less the crop
+// insets over the scale, flips, a shake from the game's xorshift, the layer's offset) and F_409cb0 (its screen quad:
+// pivot, flips, position, the white vertex colours of F_a0f550(-1) through F_a10d00, the layer's and the sprite's
+// scale and rotation as F_a10950/F_a10760). Both run for every layer drawn (~1,700 a frame in the stress test's
+// Trisagion, ~6% of its console time). The same float operations on the same values in the same order (each SSE
+// instruction's one rounding; flips as sign-bit flips; comparisons ordered, as comiss/seta), the same outputs, and
+// the registers as the game's code leaves them with the quad hooks in place (eax, ecx, edx; xmm0-7, which its
+// callers reload). ISAAC360_LAYER_HOOKS=0 runs the game's code; ISAAC360_SPRITE_HOOK_CHECK=1 runs both and compares
+// every output byte, the shake's state and the registers (the game's results kept).
+namespace {
+const bool g_layerHooks = !getenv("ISAAC360_LAYER_HOOKS") || atoi(getenv("ISAAC360_LAYER_HOOKS")) != 0;
+uint64_t g_layerChecked = 0, g_layerDiffer = 0;
+
+uint32_t f_bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+float bits_f(uint32_t u) {
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+float flip_sign(float f, uint32_t mask) { return bits_f(f_bits(f) ^ mask); }
+
+// the quad transforms as hle_quad_scale/hle_quad_rotate compute them
+void corners_scale(float* q, float ox, float oy, float sx, float sy) {
+    if (sx == 1.0f && sy == 1.0f) return;
+    const float nx = -ox, ny = -oy;
+    for (int i = 0; i < 8; i += 2) {
+        float x = nx + q[i], y = ny + q[i + 1];
+        x = x * sx;
+        y = y * sy;
+        q[i] = x + ox;
+        q[i + 1] = y + oy;
+    }
+}
+void corners_rotate(float* q, float ox, float oy, float angle) {
+    if (angle == 0.0f) return;
+    const float co = (float)cos((double)angle), si = (float)sin((double)angle);
+    const float nx = -ox, ny = -oy;
+    for (int i = 0; i < 8; i += 2) {
+        const float x = nx + q[i], y = ny + q[i + 1];
+        const float xc = x * co, ys = y * si, yc = y * co, xs = x * si;
+        const float rx = xc - ys, ry = yc + xs;
+        q[i] = rx + ox;
+        q[i + 1] = ry + oy;
+    }
+}
+
+// [a, a + n) and [b, b + m) share a byte
+bool spans_meet(uint32_t a, uint32_t n, uint32_t b, uint32_t m) { return a < b + m && b < a + n; }
+
+// the registers a hook leaves: eax, ecx, edx and xmm0-7 (lane 0; the others zero, as each one is here)
+struct LayerRegs {
+    uint32_t eax, ecx, edx;
+    float x[8];
+};
+
+void layer_regs_set(X86* c, const LayerRegs& r) {
+    c->r[0] = r.eax;
+    c->r[1] = r.ecx;
+    c->r[2] = r.edx;
+    for (int i = 0; i < 8; ++i) {
+        X86Xmm v;
+        memset(&v, 0, sizeof(v));
+        v.u[X32(0)] = f_bits(r.x[i]);
+        c->x[i] = v;
+    }
+}
+
+void put_floats(uint8_t* b, const float* f, int n) {
+    for (int i = 0; i < n; ++i) {
+        const uint32_t u = f_bits(f[i]);
+        b[4 * i] = (uint8_t)u;
+        b[4 * i + 1] = (uint8_t)(u >> 8);
+        b[4 * i + 2] = (uint8_t)(u >> 16);
+        b[4 * i + 3] = (uint8_t)(u >> 24);
+    }
+}
+
+// The stack a check's call of the game's function runs on: below the hooked call's own (esp - 128), with its seven
+// arguments and guest_call's return marker; the esp the function then sees.
+const uint32_t kCheckDrop = 128;
+uint32_t check_entry_esp(uint32_t esp) { return esp - kCheckDrop - 4 * 7 - 4; }
+
+// check mode: the game's function (args as the call had them), then its outputs and registers against the host's
+void layer_check(X86* c, const char* what, uint32_t fn, const uint32_t* args, uint32_t out, const uint8_t* want,
+                 uint32_t n, const LayerRegs& regs, uint32_t rngWant, bool rng) {
+    const uint32_t esp = c->r[4];
+    c->r[4] = esp - kCheckDrop;
+    g_layerInCheck = true;
+    guest_call(c, fn, 7, args, true);
+    g_layerInCheck = false;
+    c->r[4] = esp;
+    ++g_layerChecked;
+    char why[160] = "";
+    for (uint32_t i = 0; i < n && !why[0]; ++i)
+        if (g_mem[out + i] != want[i])
+            snprintf(why, sizeof(why), "output byte %u: the game's %02x, the host's %02x", i, g_mem[out + i], want[i]);
+    if (!why[0] && rng && RD32(0xC33914) != rngWant)
+        snprintf(why, sizeof(why), "the shake's state: the game's %08x, the host's %08x", RD32(0xC33914), rngWant);
+    const uint32_t r3[3] = {regs.eax, regs.ecx, regs.edx};
+    for (int i = 0; i < 3 && !why[0]; ++i)
+        if (c->r[i] != r3[i]) snprintf(why, sizeof(why), "r%d: the game's %08x, the host's %08x", i, c->r[i], r3[i]);
+    for (int i = 0; i < 8 && !why[0]; ++i)
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t w = k ? 0u : f_bits(regs.x[i]);
+            if (c->x[i].u[X32(k)] != w) {
+                snprintf(why, sizeof(why), "xmm%d lane %d: the game's %08x, the host's %08x", i, k, c->x[i].u[X32(k)],
+                         w);
+                break;
+            }
+        }
+    if (why[0] && ++g_layerDiffer <= 20) recomp_log("sprite hook check: %s %s", what, why);
+    if ((g_layerChecked & (g_layerChecked - 1)) == 0 && g_layerChecked >= 1024)
+        recomp_log("sprite hook check: %llu layer quads compared, %llu differ", (unsigned long long)g_layerChecked,
+                   (unsigned long long)g_layerDiffer);
+}
+
+// one step of the game's xorshift (its shift counts in globals; x86 masks a 32-bit shift's count to 5 bits)
+uint32_t shake_step(uint32_t s) {
+    const uint32_t a = (s >> (RD32(0xC33918) & 31)) ^ s;
+    const uint32_t b = (a << (RD32(0xC3391C) & 31)) ^ a;
+    return (b >> (RD32(0xC33920) & 31)) ^ b;
+}
+// a step's value: the unsigned through a double, rounded to a float, times the scale, less the half, times the span
+float shake_value(uint32_t s, float scale, float half, float span) {
+    const double d = (double)(int32_t)s + RDD(0xBACB00 + 8 * (s >> 31));
+    float f = (float)d;
+    f = f * scale;
+    f = f - half;
+    return f * span;
+}
+}  // namespace
+
+// F_4098a0(out, unused, frame, layer, v1, v2, sprite), ret 1Ch: out's eight corner floats and its byte 0x20
+extern "C" int hle_layer_geometry(X86* c) {
+    if (!g_spriteHooks || !g_layerHooks || g_layerInCheck || g_quadInCheck) return 0;
+    const uint32_t esp = c->r[4];
+    const uint32_t out = RD32(esp + 4), frame = RD32(esp + 12), layer = RD32(esp + 16), v1 = RD32(esp + 20),
+                   v2 = RD32(esp + 24), sprite = RD32(esp + 28);
+    // the game reads some inputs after its first writes: any overlap with the output, the game's code
+    if (spans_meet(out, 0x21, frame, 0x20) || spans_meet(out, 0x21, layer + 0x32, 0x66) ||
+        spans_meet(out, 0x21, v1, 8) || spans_meet(out, 0x21, v2, 8) || spans_meet(out, 0x21, sprite + 0x9C, 0x78) ||
+        spans_meet(out, 0x21, 0xC33914, 0x10) || spans_meet(out, 0x21, 0xC7977D, 1))
+        return 0;
+    const uint32_t mask = RD32(0xBACB70);
+    const uint8_t fx = RD8(sprite + 0x100);
+    uint8_t fy = RD8(sprite + 0x101);
+    if (RD8(0xC7977D)) fy = fy == 0;
+    const float spriteSy = RDF(sprite + 0xA0);                            // xmm5
+    const float sx = RDF(frame + 0x18) * RDF(layer + 0x34);               // xmm6
+    const float sy = RDF(frame + 0x1C) * RDF(layer + 0x38);               // xmm4
+    const float fx0 = RDF(frame), fy0 = RDF(frame + 4);
+    const float x1 = RDF(v1) / sx + fx0;
+    const float xr = fx0 + RDF(frame + 8);
+    const float y1 = RDF(v1 + 4) / sy + fy0;
+    const float x2 = xr - RDF(v2) / sx;
+    const float yb = fy0 + RDF(frame + 0xC);
+    const float y2 = yb - RDF(v2 + 4) / sy;
+    const float spriteSx = RDF(sprite + 0x9C);                            // xmm7
+    float q[8] = {x1, y1, x2, y1, x1, y2, x2, y2};
+    float xmm1 = y1, xmm3 = y2;
+    const float sxf = RD8(layer + 0x32) ? flip_sign(sx, mask) : sx;
+    const float sxs = fx ? flip_sign(spriteSx, mask) : spriteSx;
+    if ((0.0f > sxs) != (0.0f > sxf)) {                                  // left and right swapped
+        const float a0 = q[0], a4 = q[4], a5 = q[5];
+        q[0] = x2;
+        q[1] = q[3];
+        q[2] = a0;
+        q[3] = y1;
+        q[4] = q[6];
+        q[5] = q[7];
+        q[7] = a5;
+        q[6] = a4;
+        xmm1 = a4;
+        xmm3 = x2;
+    }
+    const float syf = RD8(layer + 0x33) ? flip_sign(sy, mask) : sy;
+    const float sys = fy ? flip_sign(spriteSy, mask) : spriteSy;
+    const bool down = 0.0f > syf;
+    if ((0.0f > sys) != down) {                                          // top and bottom swapped
+        for (int i = 0; i < 4; ++i) {
+            const float t = q[i];
+            q[i] = q[i + 4];
+            q[i + 4] = t;
+        }
+    }
+    const uint32_t flags = RD32(sprite + 0x110) | RD32(layer + 0x8C);
+    const bool shake = (flags & 2) != 0;
+    uint32_t s2 = 0, ecx = down ? 1u : 0u;
+    float xmm2 = bits_f(mask), xmm4 = syf;
+    if (shake) {
+        const uint32_t s0 = RD32(0xC33914);
+        if (!s0) return 0;                                               // the game's error path
+        const uint32_t s1 = shake_step(s0);
+        if (!s1) return 0;
+        s2 = shake_step(s1);
+        const float w = q[2] - q[0], h = q[5] - q[1];
+        const float scale = RDF(0xBA9FF0), half = RDF(0xBAA2D0);
+        const float dy = shake_value(s1, scale, half, h);
+        const float dx = shake_value(s2, scale, half, w);
+        q[0] = dx + q[0];
+        q[1] = dy + q[1];
+        q[2] = dx + q[2];
+        q[3] = dy + q[3];
+        q[4] = dx + q[4];
+        q[6] = dx + q[6];
+        q[5] = dy + q[5];
+        q[7] = dy + q[7];
+        xmm1 = q[6];
+        xmm2 = q[7];
+        xmm3 = scale;
+        xmm4 = half;
+        ecx = RD32(0xC33920);
+    }
+    const float ox = RDF(layer + 0x90), oy = RDF(layer + 0x94);
+    for (int i = 0; i < 8; i += 2) {
+        q[i] = ox + q[i];
+        q[i + 1] = oy + q[i + 1];
+    }
+    LayerRegs regs;
+    regs.eax = out;
+    regs.ecx = ecx;
+    regs.edx = layer;
+    regs.x[0] = q[7];
+    regs.x[1] = xmm1;
+    regs.x[2] = xmm2;
+    regs.x[3] = xmm3;
+    regs.x[4] = xmm4;
+    regs.x[5] = sys;
+    regs.x[6] = sxf;
+    regs.x[7] = sxs;
+    uint8_t bytes[0x21];
+    put_floats(bytes, q, 8);
+    bytes[0x20] = 1;
+    if (g_quadCheck) {
+        const uint32_t args[7] = {out, RD32(esp + 8), frame, layer, v1, v2, sprite};
+        layer_check(c, "geometry", 0x4098a0, args, out, bytes, 0x21, regs, s2, shake);
+    } else {
+        memcpy(g_mem + out, bytes, 0x21);
+        if (shake) WR32(0xC33914, s2);
+        layer_regs_set(c, regs);
+    }
+    c->r[4] = esp + 4 + 0x1C;
+    return 1;
+}
+
+// F_409cb0(out, pos, frame, layer, a5, a6, sprite), ret 1Ch: out's quad (eight corner floats, four vertex colours)
+extern "C" int hle_layer_quad(X86* c) {
+    if (!g_spriteHooks || !g_layerHooks || g_layerInCheck || g_quadInCheck) return 0;
+    const uint32_t esp = c->r[4];
+    const uint32_t out = RD32(esp + 4), pos = RD32(esp + 8), frame = RD32(esp + 12), layer = RD32(esp + 16),
+                   a5 = RD32(esp + 20), a6 = RD32(esp + 24), sprite = RD32(esp + 28);
+    if (spans_meet(out, 0x70, frame, 0x60) || spans_meet(out, 0x70, layer + 0x32, 0x5E) ||
+        spans_meet(out, 0x70, pos, 8) || spans_meet(out, 0x70, a5, 8) || spans_meet(out, 0x70, a6, 8) ||
+        spans_meet(out, 0x70, sprite + 0x94, 0x80))
+        return 0;
+    const uint32_t mask = RD32(0xBACB70);
+    const uint32_t fl = RD32(sprite + 0x110) | RD32(layer + 0x8C);
+    const uint8_t fxs = RD8(sprite + 0x100);
+    uint8_t fys = RD8(sprite + 0x101);
+    if (RD8(0xC7977D)) fys = fys == 0;
+    const float lsx = RDF(layer + 0x34);
+    float xmm2 = RDF(sprite + 0xA0), xmm4 = RDF(sprite + 0xA4), xmm3 = RDF(frame + 0x5C);
+    float xmm7 = RDF(frame + 0x18), xmm6 = RDF(frame + 0x1C);
+    xmm6 = xmm6 * RDF(layer + 0x38);
+    xmm7 = xmm7 * lsx;
+    float L0C = RDF(frame + 0x20), L10 = RDF(frame + 0x24);
+    float xmm0 = RDF(frame + 0x10) + RDF(layer + 0x40);
+    xmm3 = xmm3 + RDF(layer + 0x3C);
+    xmm0 = xmm0 + RDF(sprite + 0x94);
+    float L14 = xmm0;
+    float L24 = RDF(frame + 0x14) + RDF(layer + 0x44);
+    L24 = L24 + RDF(sprite + 0x98);
+    xmm0 = RDF(sprite + 0x9C);
+    if (fl & 8) {
+        xmm2 = RDF(layer + 0x38);
+        xmm0 = lsx * RDF(sprite + 0x9C);
+        xmm2 = xmm2 * RDF(sprite + 0xA0);
+        xmm7 = RDF(frame + 0x18);
+        xmm6 = RDF(frame + 0x1C);
+    }
+    if (RD8(layer + 0x32)) xmm7 = flip_sign(xmm7, mask);
+    if (fxs) xmm0 = flip_sign(xmm0, mask);
+    if (0.0f > xmm0) {                                                   // the sprite's x scale negative
+        xmm0 = flip_sign(xmm0, mask);
+        xmm3 = flip_sign(xmm3, mask);
+        xmm4 = flip_sign(xmm4, mask);
+        L14 = flip_sign(L14, mask);
+        L0C = RDF(frame + 8) - RDF(frame + 0x20);
+    }
+    const float L34 = xmm0;
+    if (0.0f > xmm7) {                                                   // the layer's x scale negative
+        L0C = RDF(frame + 8) - L0C;
+        xmm7 = flip_sign(xmm7, mask);
+    }
+    if (RD8(layer + 0x33)) xmm6 = flip_sign(xmm6, mask);
+    if (fys) xmm2 = flip_sign(xmm2, mask);
+    float py, ybase;
+    if (0.0f > xmm2) {                                                   // the sprite's y scale negative
+        py = RDF(frame + 0xC) - RDF(frame + 0x24);
+        xmm2 = flip_sign(xmm2, mask);
+        xmm3 = flip_sign(xmm3, mask);
+        xmm4 = flip_sign(xmm4, mask);
+        L10 = py;
+        ybase = flip_sign(L24, mask);
+    } else {
+        py = L10;
+        ybase = L24;
+    }
+    const float L38 = xmm2, L1C = xmm3, L20 = xmm4;
+    if (0.0f > xmm6) {                                                   // the layer's y scale negative
+        py = RDF(frame + 0xC) - L10;
+        xmm6 = flip_sign(xmm6, mask);
+    }
+    const float L2C = xmm7, L30 = xmm6;
+    float gx = RDF(0xC7B640), gy = RDF(0xC7B644);
+    const uint32_t game = RD32(0xC71678);
+    if (game && RD8(0xC33910)) {
+        gx = RDF(game + 0x2650C);
+        gy = RDF(game + 0x26510);
+    }
+    gx = gx + RDF(pos);
+    gy = gy + RDF(pos + 4);
+    float xmm5 = gx + L14;
+    const float o1x = gx + RDF(sprite + 0x94), o1y = gy + RDF(sprite + 0x98);
+    const float yo = gy + ybase;
+    const float o2x = xmm5, o2y = yo;                                    // L24, L28 from here
+    xmm5 = xmm5 - L0C;
+    const float xmm4b = yo - py;
+    // the vertex colour: F_a0f550(-1), each channel's 255 through a double, over the game's 255.0f
+    const float chan = (float)((double)255 + RDD(0xBACB00)) / RDF(0xBAAAE4);
+    const float y2 = (xmm4b + RDF(frame + 0xC)) - RDF(a6 + 4) / xmm6;
+    const float a6x = RDF(a6) / xmm7;
+    const float x2 = (xmm5 + RDF(frame + 8)) - a6x;
+    const float y1 = RDF(a5 + 4) / xmm6 + xmm4b;
+    const float x1 = RDF(a5) / xmm7 + xmm5;
+    float q[8] = {x1, y1, x2, y1, x1, y2, x2, y2};
+    corners_scale(q, o2x, o2y, L2C, L30);
+    corners_scale(q, o1x, o1y, L34, L38);
+    const float k = RDF(0xBAA088);
+    corners_rotate(q, o2x, o2y, L1C * k);
+    const float angle2 = L20 * k;
+    corners_rotate(q, o1x, o1y, angle2);
+    uint8_t bytes[0x70];
+    put_floats(bytes, q, 8);
+    const float colour[5] = {chan, chan, chan, chan, 0.0f};
+    for (int v = 0; v < 4; ++v) put_floats(bytes + 0x20 + 0x14 * v, colour, 5);
+    LayerRegs regs;
+    regs.eax = out;
+    regs.ecx = out;
+    regs.x[0] = y2;
+    regs.x[1] = x1;
+    regs.x[2] = angle2;
+    regs.x[3] = x2;
+    regs.x[4] = xmm4b;
+    regs.x[5] = xmm5;
+    regs.x[6] = xmm6;
+    regs.x[7] = xmm7;
+    // edx: the second scale's scale pointer (F_409cb0's local at its frame + 0x34), as hle_quad_scale leaves it
+    const uint32_t entry = g_quadCheck ? check_entry_esp(esp) : esp;
+    regs.edx = (((entry - 4) & ~7u) - 0x50) + 0x34;
+    if (g_quadCheck) {
+        const uint32_t args[7] = {out, pos, frame, layer, a5, a6, sprite};
+        layer_check(c, "quad", 0x409cb0, args, out, bytes, 0x70, regs, 0, false);
+    } else {
+        memcpy(g_mem + out, bytes, 0x70);
+        layer_regs_set(c, regs);
+    }
+    c->r[4] = esp + 4 + 0x1C;
     return 1;
 }
 
