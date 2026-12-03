@@ -87,7 +87,10 @@ if(EXISTS "${HOT_FUNCS}")
         math(EXPR HOT_COUNT "${HOT_COUNT} + 1")
     endforeach()
 endif()
-string(REPLACE "${TEXT_RULE}" "/* the hot code: tools/recomp/hot_funcs.txt */\n${HOT_RULES}\t\t${TEXT_RULE}" LD_TEXT "${LD_TEXT}")
+# then the libraries it calls (floor, which -mcpu=cell has no instruction for, memcpy, new and delete, the SDK's
+# locks and clocks), which the plain order put past the far end of the translated code
+set(LIB_RULES "\t\t*libm.a:*(.text .text.*)\n\t\t*libc.a:*(.text .text.*)\n\t\t*libgcc.a:*(.text .text.*)\n\t\t*libstdc++.a:*(.text .text.*)\n\t\t*libxsdk.a:*(.text .text.*)\n")
+string(REPLACE "${TEXT_RULE}" "/* the hot code: tools/recomp/hot_funcs.txt */\n${HOT_RULES}${LIB_RULES}\t\t${TEXT_RULE}" LD_TEXT "${LD_TEXT}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/isaac360.ld" "${LD_TEXT}")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${HOT_FUNCS}" "${XSDK_LD}")
 string(FIND "${CMAKE_EXE_LINKER_FLAGS}" "-T ${XSDK_LD}" LD_FLAG_AT)
