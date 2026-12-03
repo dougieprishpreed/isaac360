@@ -679,7 +679,9 @@ static void log_slow_frame(double game, double present) {
     // ISAAC360_PROFILE_START=1: the samples of the first frames too (the start-up's loads), dumped at frame 3
     static const bool profileStart = getenv("ISAAC360_PROFILE_START") != 0;
     if (profiling) recomp_profile_frame((game + present > slowMs && g_frames > 3) || (profileStart && g_frames < 3));
-    if (game + present > slowMs && g_frames > 3 && g_times.slowLogged < 12) {
+    // the first 12 of each 600 frames, and every hitch of 200 ms or more past them (a heavy room's 50 ms frames used
+    // the 12 up before the stress test's 502 ms bomb-tears frame, which went unexplained)
+    if (game + present > slowMs && g_frames > 3 && (g_times.slowLogged < 12 || game + present >= 200.0)) {
         ++g_times.slowLogged;
         recomp_log("slow frame %u: game %.1f ms, present %.1f; read %llu KB (%llu KB from the drive in %.1f ms), %u images "
                    "made (%llu as an earlier load left them), %llu KB uploaded; textures %.1f ms for %llu KB, packed images "

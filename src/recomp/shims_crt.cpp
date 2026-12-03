@@ -262,9 +262,74 @@ bool room_format(uint32_t a) {
     return a && a + sizeof(kRoom) <= g_mem_size && !memcmp(g_mem + a, kRoom, sizeof(kRoom));
 }
 
+static void append_u32(std::string& out, uint32_t v, unsigned base, bool upper) {
+    char b[12];
+    int n = 0;
+    const char* digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    do {
+        b[n++] = digits[v % base];
+        v /= base;
+    } while (v);
+    while (n) out += b[--n];
+}
+
+// The common formats without format_guest's strings per conversion: "Texture%d" (the sampler names the game
+// formats for each draw, ~120 a frame in a crowded room) and resource paths with %s. Plain text and %d %i %u %x %X
+// %c %s %% with no flags, width, precision or size; false for anything else (format_guest then).
+static bool format_simple(uint32_t fmt, uint32_t va, std::string& out) {
+    if (!fmt || fmt >= g_mem_size) return false;
+    const char* f = (const char*)g_mem + fmt;
+    const size_t room = g_mem_size - fmt;
+    out.clear();
+    for (size_t i = 0; i < room;) {
+        size_t run = i;
+        while (run < room && f[run] && f[run] != '%') ++run;
+        out.append(f + i, run - i);
+        if (run >= room) return false;
+        if (!f[run]) return true;
+        if (run + 1 >= room) return false;
+        const char conv = f[run + 1];
+        switch (conv) {
+        case '%': out += '%'; break;
+        case 'd': case 'i': {
+            int32_t v = (int32_t)RD32(va);
+            va += 4;
+            if (v < 0) out += '-';
+            append_u32(out, v < 0 ? 0u - (uint32_t)v : (uint32_t)v, 10, false);
+            break;
+        }
+        case 'u': append_u32(out, RD32(va), 10, false); va += 4; break;
+        case 'x': append_u32(out, RD32(va), 16, false); va += 4; break;
+        case 'X': append_u32(out, RD32(va), 16, true); va += 4; break;
+        case 'c': {                                 // a NUL adds nothing, as format_guest's snprintf
+            const char ch = (char)RD32(va);
+            va += 4;
+            if (ch) out += ch;
+            break;
+        }
+        case 's': {
+            uint32_t a = RD32(va);
+            va += 4;
+            if (!a) {
+                out += "(null)";
+                break;
+            }
+            if (a >= g_mem_size) return false;
+            const char* p = (const char*)g_mem + a;
+            const void* z = memchr(p, 0, g_mem_size - a);
+            out.append(p, z ? (size_t)((const char*)z - p) : g_mem_size - a);
+            break;
+        }
+        default: return false;
+        }
+        i = run + 2;
+    }
+    return false;
+}
+
 // the game's formatted strings (its log lines among them): traced and watched, then written to buf (count bytes at most)
 uint32_t vsprintf_common(X86* c, uint32_t buf, uint32_t count, uint32_t fmt, uint32_t va, std::string& s) {
-    s = format_guest(guest_str(fmt), va);
+    if (!format_simple(fmt, va, s)) s = format_guest(guest_str(fmt), va);
     // ISAAC360_TRACE_PRINTF=1 logs the first 3000 strings, =N the first N; ISAAC360_TRACE_PRINTF_ONLY="a,b" only those
     // holding one of the words (a whole run's game log lines without its file lookups)
     static int trace = getenv("ISAAC360_TRACE_PRINTF") ? (atoi(getenv("ISAAC360_TRACE_PRINTF")) > 1 ? atoi(getenv("ISAAC360_TRACE_PRINTF")) : 3000) : 0;
@@ -293,25 +358,26 @@ uint32_t vsprintf_common(X86* c, uint32_t buf, uint32_t count, uint32_t fmt, uin
         looks_room_entered();
     }
     warm_log_line(s.c_str());
-    // an audit script's marks (Lua "audit: <what>"): the frames since the last one get their line (shims_gl.cpp)
-    size_t mark = s.find("Lua Debug: audit: ");
-    if (mark != std::string::npos) gl_audit_mark(s.c_str() + mark + 18);
     if (s.find("Creating video from data source") != std::string::npos) gl_video_created();
-    size_t shotAt = s.find("Lua Debug: shot: ");
-    if (shotAt != std::string::npos) gl_shot_named(s.c_str() + shotAt + 17);
-    size_t probe = s.find("Lua Debug: looks: probe ");
-    if (probe != std::string::npos) looks_probe(s.c_str() + probe + 24);
-    // a test script's pad presses (Lua "isaac360 pad: <steps>", shims_input.cpp): the way out to the menu and back
-    size_t padAt = s.find("Lua Debug: isaac360 pad: ");
-    if (padAt != std::string::npos) shims_pad_macro(s.c_str() + padAt + 25);
-    if (s.find("Lua Debug: count: on") != std::string::npos) recomp_count_mark(true, count_line);
-    // a test script's serial mode (gl_vk.cpp): each GPU command and each line of the game's log to the drive at once
-    if (s.find("Lua Debug: isaac360 serial: on") != std::string::npos) gl_vk_serial(true);
-    if (s.find("Lua Debug: isaac360 serial: off") != std::string::npos) gl_vk_serial(false);
-    if (s.find("Lua Debug: isaac360 flight: on") != std::string::npos) gl_vk_flight(true);
-    if (s.find("Lua Debug: isaac360 flight: off") != std::string::npos) gl_vk_flight(false);
+    // test scripts' lines (Lua's Isaac.DebugString): looked for only in those, not in every string the game formats
+    const size_t lua = s.find("Lua Debug: ");
+    if (lua != std::string::npos) {
+        const char* l = s.c_str() + lua + 11;
+        // an audit script's marks ("audit: <what>"): the frames since the last one get their line (shims_gl.cpp)
+        if (!strncmp(l, "audit: ", 7)) gl_audit_mark(l + 7);
+        if (!strncmp(l, "shot: ", 6)) gl_shot_named(l + 6);
+        if (!strncmp(l, "looks: probe ", 13)) looks_probe(l + 13);
+        // a test script's pad presses ("isaac360 pad: <steps>", shims_input.cpp): the way out to the menu and back
+        if (!strncmp(l, "isaac360 pad: ", 14)) shims_pad_macro(l + 14);
+        if (!strncmp(l, "count: on", 9)) recomp_count_mark(true, count_line);
+        // a test script's serial mode (gl_vk.cpp): each GPU command and each line of the game's log to the drive at once
+        if (!strncmp(l, "isaac360 serial: on", 19)) gl_vk_serial(true);
+        if (!strncmp(l, "isaac360 serial: off", 20)) gl_vk_serial(false);
+        if (!strncmp(l, "isaac360 flight: on", 19)) gl_vk_flight(true);
+        if (!strncmp(l, "isaac360 flight: off", 20)) gl_vk_flight(false);
+    }
     gl_vk_serial_note(s.c_str());
-    if (s.find("Lua Debug: count: off") != std::string::npos) recomp_count_mark(false, count_line);
+    if (lua != std::string::npos && !strncmp(s.c_str() + lua + 11, "count: off", 10)) recomp_count_mark(false, count_line);
     if (buf && count) guest_write_str(buf, s, count);
     return (uint32_t)s.size();
 }

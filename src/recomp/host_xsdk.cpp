@@ -103,17 +103,48 @@ VkResult CreateSurface(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, VkSu
 }
 
 // ------------------------------------------------------------------------------------------------ memory
+// Guest memory (the game's heap, its images' data, Lua's) in 64 KB pages: the kernel's default 4 KB pages give the
+// TLB ~4 MB of reach, and the game's pointer chasing misses it constantly. Measured on the console (forever360's
+// bench): a cache miss 316 ns in 4 KB pages, 200 in 64 KB; a missing store 133 against 29; dcbt is dropped on a TLB
+// miss. The runtime commits and gives back in 64 KB units already (runtime.cpp kPage). ISAAC360_GUEST_PAGES=4 keeps
+// 4 KB pages; a reservation the kernel refuses in 64 KB pages falls back to them too.
+uint32_t gGuestPageFlags = 0;
+
+bool LargePagesWanted() {
+    const char* pages = getenv("ISAAC360_GUEST_PAGES");
+    return !(pages && atoi(pages) == 4);
+}
+
 uint8_t* ReserveMemory(uint32_t size) {
+    const bool large = LargePagesWanted();
     void* p = 0;
     uint32_t n = size;
+    if (large && NT_SUCCESS(NtAllocateVirtualMemory(&p, &n, MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE, 0))) {
+        // a commit in its pages proved at once: a kernel that reserves them but won't commit them would otherwise
+        // fail the game's first allocation
+        void* q = p;
+        uint32_t m = 64u << 10;
+        if (NT_SUCCESS(NtAllocateVirtualMemory(&q, &m, MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE, 0))) {
+            gGuestPageFlags = MEM_LARGE_PAGES;
+            recomp_log("guest memory: %u MB reserved in 64 KB pages", size >> 20);
+            return (uint8_t*)p;
+        }
+        uint32_t none = 0;
+        NtFreeVirtualMemory(&p, &none, MEM_RELEASE, 0);
+        recomp_log("guest memory: a commit in 64 KB pages failed");
+    }
+    p = 0;
+    n = size;
     if (!NT_SUCCESS(NtAllocateVirtualMemory(&p, &n, MEM_RESERVE, PAGE_READWRITE, 0))) return 0;
+    recomp_log(large ? "guest memory: %u MB reserved in 4 KB pages (the kernel refused 64 KB pages)"
+                     : "guest memory: %u MB reserved in 4 KB pages (ISAAC360_GUEST_PAGES=4)", size >> 20);
     return (uint8_t*)p;
 }
 
 bool CommitMemory(uint8_t* base, uint32_t offset, uint32_t size) {
     void* p = base + offset;
     uint32_t n = size;
-    if (!NT_SUCCESS(NtAllocateVirtualMemory(&p, &n, MEM_COMMIT, PAGE_READWRITE, 0))) return false;
+    if (!NT_SUCCESS(NtAllocateVirtualMemory(&p, &n, MEM_COMMIT | gGuestPageFlags, PAGE_READWRITE, 0))) return false;
     memset(base + offset, 0, size);                  // the guest heap expects zeroed fresh memory
     return true;
 }
@@ -153,7 +184,13 @@ int ReserveTake() {
     if (g_reserve.load()) return 0;
     void* p = 0;
     uint32_t n = kReserveBytes;
-    if (!NT_SUCCESS(NtAllocateVirtualMemory(&p, &n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, 0))) return -1;
+    // in the guest memory's pages, so what its release frees can hold a guest commit (64 KB pages need whole ones)
+    const uint32_t large = LargePagesWanted() ? MEM_LARGE_PAGES : 0;
+    if (!NT_SUCCESS(NtAllocateVirtualMemory(&p, &n, MEM_RESERVE | MEM_COMMIT | large, PAGE_READWRITE, 0))) {
+        p = 0;
+        n = kReserveBytes;
+        if (!NT_SUCCESS(NtAllocateVirtualMemory(&p, &n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, 0))) return -1;
+    }
     memset(p, 0, kReserveBytes);                      // committed and touched: the pages are this title's
     void* none = nullptr;
     if (g_reserve.compare_exchange_strong(none, p)) return 1;

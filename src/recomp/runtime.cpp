@@ -415,14 +415,11 @@ void x86_regcheck(X86* c, uint32_t fn, uint32_t eip, int reg, uint32_t entry, ui
 
 // ------------------------------------------------------------------------------------------------ strings
 std::string guest_str(uint32_t a, size_t max) {
-    std::string s;
-    if (!a) return s;
-    while (a < g_mem_size && s.size() < max) {
-        char ch = (char)g_mem[a++];
-        if (!ch) break;
-        s += ch;
-    }
-    return s;
+    if (!a || a >= g_mem_size) return std::string();
+    const char* p = (const char*)g_mem + a;
+    const size_t room = std::min<size_t>(max, g_mem_size - a);
+    const void* z = memchr(p, 0, room);
+    return std::string(p, z ? (size_t)((const char*)z - p) : room);
 }
 
 std::u16string guest_wstr(uint32_t a) {
