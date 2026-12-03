@@ -35,6 +35,9 @@ def main():
     args = ap.parse_args()
     audits, windows, fired, samples, traces = [], [], {}, {}, {}
     cur = None
+    # a scenario's call counts: the last window dumped before its audit line (its "count: off" comes just before the
+    # "audit: between" that logs it; the 600-frame summaries dump partial windows in between)
+    last_window, owned = None, {}
     into, tracing = None, None          # the scenario whose samples, or whose GPU trace, the next lines are
     for raw in open(args.log, encoding='utf-8', errors='replace'):
         line = raw.split('> ', 1)[1] if raw.startswith(('printf> ', 'debug> ')) else raw
@@ -70,11 +73,15 @@ def main():
             s = SHOWN.search(line)
             audits.append((m.group(1), int(m.group(2)), float(m.group(3)), float(m.group(4)), float(m.group(5)),
                            float(m.group(6)), float(s.group(1)) if s else None, int(s.group(3)) if s else None))
+            if last_window is not None:
+                owned[len(audits) - 1] = last_window
+                last_window = None
             continue
         m = WINDOW.search(line)
         if m:
             cur = {'frames': int(m.group(1)), 'total': 0.0, 'funcs': []}
             windows.append(cur)
+            last_window = cur
             continue
         if cur is None:
             continue
@@ -88,7 +95,7 @@ def main():
     rows = []
     for i, a in enumerate(audits):
         name = a[0]
-        w = windows[i] if i < len(windows) else None
+        w = owned.get(i)
         per = est = None
         if w and w['frames']:
             limiter = sum(n for n, f in w['funcs'] if f in LIMITER)
