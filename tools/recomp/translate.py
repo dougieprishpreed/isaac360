@@ -113,15 +113,29 @@ COOKIE_CHECK, COOKIE = 0xaef12b, 0xbf93b4
 # before its callee's first instruction, and its arguments, pushed just before, were read back at once (a stall
 # each); inlined, GCC forwards them (the CPU state's pointer is restrict, see X86_RESTRICT, so its stores no longer
 # hide guest memory's). ISAAC360_INLINE_LEAVES=0: no copies.
+# Since then also the small ones that call (their calls stay calls, as in their own copy): no tail jumps, no
+# recursion through the copies. The copies go only into the console's hot code (tools/recomp/hot_funcs.txt,
+# tools/perf/hot_order.py: the functions a stress run's frames enter, linked first), where the calls are; every other
+# caller calls the function, so the rarely run code doesn't grow (without the list, every direct caller inlines).
 INLINE_MAX = 64
 INLINE_HOT = set()
+HOT_CALLERS = set()
+
+
+def _addresses(name):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+    out = set()
+    if os.path.exists(path):
+        for line in open(path, encoding='utf-8-sig'):
+            line = line.split('#', 1)[0].split()
+            if line:
+                out.add(int(line[0], 16))
+    return out
+
+
 if os.environ.get('ISAAC360_INLINE_LEAVES', '1') != '0':
-    _hot = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'inline_hot.txt')
-    if os.path.exists(_hot):
-        for _line in open(_hot):
-            _line = _line.split('#', 1)[0].split()
-            if _line:
-                INLINE_HOT.add(int(_line[0], 16))
+    INLINE_HOT = _addresses('inline_hot.txt')
+    HOT_CALLERS = _addresses('hot_funcs.txt')
 INLINE_MATH = {} if os.environ.get('ISAAC360_INLINE_MATH', '1') == '0' else {
     'floor': 'X87_PUSH(c,floor(Q2D(RD64(esp))));',
     'ceil': 'X87_PUSH(c,ceil(Q2D(RD64(esp))));',
@@ -269,6 +283,8 @@ class Fn:
         self.insns = {}
         self.succ = {}
         self.labels = set()
+        self.keep_labels = set()                       # labels kept unused: a shared region's other entries
+        self.shared = None                             # what a shared body takes from translate() (share_regions)
         self.xst = [0] * 8                             # lane 0's place per XMM register (sse_scalar)
 
     # ------------------------------------------------------------------ discovery (instruction graph)
@@ -916,7 +932,8 @@ class Fn:
                 fill = ''.join('%s=c->r[%d];' % (NAMES8[i], i) for i in range(8)
                                if site[2] >> i & 1 and i not in (0, 4))
                 fill = ('eax=(uint32_t)r_;' if site[2] & 1 else '') + 'esp=(uint32_t)(r_>>32);' + fill
-            fname = name + ('_fi' if target in self.tr.inline else '_f')
+            inline = target in self.tr.inline and (not HOT_CALLERS or self.start in HOT_CALLERS)
+            fname = name + ('_fi' if inline else '_f')
             return 'esp-=4;WR32(esp,0x%xu);%s%s{uint64_t r_=%s(c,ecx,esp);%s}%s' % (
                 ret, spill_of(site, True), self.xspill(reach), fname, fill, self.xfill(va, reach))
         return 'esp-=4;WR32(esp,0x%xu);%s%s%s(c);%s%s' % (ret, spill_of(site, True), self.xspill(reach), name,
@@ -1989,7 +2006,7 @@ class Fn:
             body.append('goto L_%x;' % prev_falls if prev_falls in self.insns and self.insns[prev_falls] is not None
                         else 'x86_unreachable(c,0x%xu);' % prev_falls)
         text = '\n'.join(body)
-        refs = set(int(x, 16) for x in re.findall(r'L_([0-9a-f]+);', text)) | {self.start}
+        refs = set(int(x, 16) for x in re.findall(r'L_([0-9a-f]+);', text)) | {self.start} | self.keep_labels
         # drop labels nobody jumps to (keeps compilers quiet and the files smaller)
         lines = []
         for line in body:
@@ -2010,6 +2027,8 @@ class Fn:
             # a hook reads and writes the CPU state: ecx and esp go there first, and come back if it declined
             hook = ('c->r[1]=ecx;c->r[4]=esp;if(%s(c))return X86_CRV(c);ecx=c->r[1];esp=c->r[4];\n' % host
                     if host else '')
+            # everything but the entry, for share_regions: equal for each entry of a region, one body serves them all
+            self.shared = None if host or keep or self.start in TRACE else (self.xdecls(), '\n'.join(lines))
             src = pre + 'uint64_t %s_f(X86* X86_RESTRICT c,uint32_t ecx,uint32_t esp){%sREGSF();X86_ENTER(c,0x%xu);%s\n%s%s%s\n' \
                         'return X86_CRV(c);\n}\n' % (name, hook, self.start, self.xdecls(), keep, entry,
                                                      '\n'.join(lines))
@@ -2229,11 +2248,27 @@ def main():
     if FAST and not TAG:
         for st in INLINE_HOT:
             f = rf.flows.get(st)
-            if (f is not None and f.leaf and not f.opaque and not f.hooked and not f.seh and not f.capture and
-                    st not in HOST and st not in TRACE and len(tr.fns[st].order) <= INLINE_MAX):
+            if (f is not None and not f.tails and not f.has_itail and st not in f.callees and not f.opaque and
+                    not f.hooked and not f.seh and not f.capture and st not in HOST and st not in TRACE and
+                    len(tr.fns[st].order) <= INLINE_MAX):
                 tr.inline.add(st)
-        print('inline copies: %d of the %d hot functions are small leaves' % (len(tr.inline), len(INLINE_HOT)),
-              file=sys.stderr)
+        # no cycle through the copies (each would inline the next for ever): drop a copy that reaches itself
+        def reaches_self(st):
+            seen, todo = set(), [g for g in rf.flows[st].callees if g in tr.inline]
+            while todo:
+                g = todo.pop()
+                if g == st:
+                    return True
+                if g not in seen:
+                    seen.add(g)
+                    todo.extend(h for h in rf.flows[g].callees if h in tr.inline)
+            return False
+        for st in sorted(tr.inline):
+            if reaches_self(st):
+                tr.inline.discard(st)
+        leaves = sum(1 for st in tr.inline if rf.flows[st].leaf)
+        print('inline copies: %d of the %d hot functions are small (%d leaves), into %d hot callers' % (
+            len(tr.inline), len(INLINE_HOT), leaves, len(HOT_CALLERS)), file=sys.stderr)
     kinds = {int(k, 16): v.get('kind') for k, v in tr.p['functions'].items()}
     odd = rf.report(kinds)
     print('register flow: %d steps; %d address-taken functions read or change past eax/ecx/edx or read flags'
@@ -2266,9 +2301,52 @@ def main():
         for st, extra_in, extra_cl, fin in odd:
             fp.write('F_%x %s: reads %s, changes %s, flags in %x\n' % (
                 st, kinds.get(st), regflow.mask_names(extra_in) or '-', regflow.mask_names(extra_cl) or '-', fin))
+    # Entries into one region: the analysis gives them the same blocks, as when code is reached through addresses in
+    # data. Each was a whole copy of the region entered at its own label: 338 of them over one region near the game's
+    # GL set-up came to 24 MB of the console's ~96 MB of translated code. Where the copies come out the same but for
+    # their entry, one body (S_x_f, x its first entry) serves them all, entered through a switch on the entry each
+    # function passes it. ISAAC360_SHARE_REGIONS=0: a copy each.
+    shared_src, shared_skip = {}, set()
+    if FAST and not TAG and os.environ.get('ISAAC360_SHARE_REGIONS', '1') != '0':
+        regions = {}
+        for st in starts:
+            v = tr.p['functions'].get('%08x' % st)
+            if v is not None:
+                regions.setdefault(tuple(sorted(v['blocks'])), []).append(st)
+        n_regions = n_entries = 0
+        for members in regions.values():
+            if len(members) < 2 or any(m in tr.inline for m in members):
+                continue
+            members.sort()
+            for m in members:
+                tr.fns[m].keep_labels = set(members)
+            done = [tr.fns[m].translate() for m in members]
+            bodies = [tr.fns[m].shared for m in members]
+            if (any(b is None for b in bodies) or any(b != bodies[0] for b in bodies[1:]) or
+                    any('\nL_%x:\n' % m not in '\n' + bodies[0][1] + '\n' for m in members)):
+                for m in members:
+                    tr.fns[m].keep_labels = set()
+                continue
+            first = members[0]
+            xdecls, lines = bodies[0]
+            enter = 'switch(entry_){%sdefault:goto L_%x;}\n' % (
+                ''.join('case 0x%xu:goto L_%x;' % (m, m) for m in members), first)
+            src = ('static uint64_t S_%x_f(X86* X86_RESTRICT c,uint32_t ecx,uint32_t esp,uint32_t entry_){REGSF();'
+                   'X86_ENTER(c,entry_);%s\n%s%s\nreturn X86_CRV(c);\n}\n' % (first, xdecls, enter, lines))
+            for m in members:
+                src += ('uint64_t F_%x_f(X86* X86_RESTRICT c,uint32_t ecx,uint32_t esp){return S_%x_f(c,ecx,esp,0x%xu);}\n'
+                        'void F_%x(X86* c){F_%x_f(c,c->r[1],c->r[4]);}\n' % (m, first, m, m, m))
+            shared_src[first] = (src, done[0][1])
+            shared_skip.update(members[1:])
+            n_regions += 1
+            n_entries += len(members)
+        print('shared regions: %d bodies serve %d entries' % (n_regions, n_entries), file=sys.stderr)
     inline_src = {}
     for i, s in enumerate(starts):
-        src, unh = tr.fns[s].translate()
+        if s in shared_skip:                        # its wrapper went with its region's body
+            decls.append('void F_%x(X86* c);' % s)
+            continue
+        src, unh = shared_src[s] if s in shared_src else tr.fns[s].translate()
         total.update(unh)
         if s in tr.inline:
             head = 'uint64_t F_%x_f(X86* X86_RESTRICT c,uint32_t ecx,uint32_t esp){' % s
@@ -2287,7 +2365,10 @@ def main():
     for name in os.listdir(OUT):
         if name.startswith('f') and name.endswith('.c') and name[1:-2].isdigit() and int(name[1:-2]) >= nfile:
             os.remove(os.path.join(OUT, name))
-    text = '#pragma once\n' + lanes(''.join(inline_src[s] for s in sorted(inline_src)))
+    # declared first: a copy may call another's
+    text = '#pragma once\n' + ''.join('X86_INLINE uint64_t F_%x_fi(X86* X86_RESTRICT c,uint32_t ecx,uint32_t esp);\n' % s
+                                      for s in sorted(inline_src)) + \
+        lanes(''.join(inline_src[s] for s in sorted(inline_src)))
     path = os.path.join(OUT, 'inline.h')
     if not os.path.exists(path) or open(path, encoding='utf-8').read() != text:
         with open(path, 'w', newline='\n') as fp:

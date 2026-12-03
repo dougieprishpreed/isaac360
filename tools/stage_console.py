@@ -25,9 +25,10 @@ Dross, the Burning Basement and the Flooded Caves, and a room of Gapers with a p
 and Wavy Cap), --targeted-test tools/targeted_test.lua (a new run on Hard, restarted on the seed GXX8 62M6, plays
 itself for ~8 minutes: Exits and Continues where a room's top wall went missing, Downpour's boss, Hush's later phases,
 mass deaths, then the title screen), --stress-test tools/stress_test.lua (a new run, Normal or Hard, on the same
-seed: ~6 minutes of the builds and rooms veteran players find slow, lasers, tear storms, splitting tears, bombs,
-familiars, crowded rooms, Downpour's rain and the Secret Exit, each 10 s with its own audit line, samples, GPU trace
-and picture; isaac360_args.txt gets --save save_stress, a fresh save of its own, and ISAAC360_PROFILE=room) to an
+seed: ~9 minutes of the builds and rooms veteran players find slow, lasers, tear storms, splitting tears, bombs,
+familiars, crowded rooms, Downpour's rain, crowds, fireplaces and boss, the Secret Exit, mass death, Mom's and Mom's
+Heart's deaths, each 10 s with its own audit line, samples, GPU trace and picture, then the ending's video and the
+credits; isaac360_args.txt gets --save save_stress, a fresh save of its own, and ISAAC360_PROFILE=room) to an
 overlay copy of the game's resources/scripts/main.lua in save/overlay (the stress test's in save_stress/overlay);
 staging without any removes that copy. --targeted-test also adds the line ISAAC360_TRACE_LOADS=40 to isaac360_args.txt
 (each Continue's load frame's passes and draws in the log), which staging without it takes out, as it does the old
@@ -147,9 +148,9 @@ def main():
                     help="a new run on Hard visits busy rooms with and without effects, ~3 minutes "
                          "(tools/room_test.lua)")
     ap.add_argument('--stress-test', action='store_true',
-                    help='a new run (Normal or Hard) plays ~6 minutes of laser, tear, bomb and familiar builds, '
-                         "crowded rooms, Downpour's rain and the Secret Exit, each with its own audit line "
-                         '(tools/stress_test.lua)')
+                    help='a new run (Normal or Hard) plays ~9 minutes of laser, tear, bomb and familiar builds, '
+                         "crowded rooms, Downpour, the Secret Exit, mass death and Mom's and Mom's Heart's deaths, "
+                         'each with its own audit line, then the ending (tools/stress_test.lua)')
     ap.add_argument('--targeted-test', action='store_true',
                     help='a new run on Hard (seed GXX8 62M6) plays itself for ~8 minutes: Continues where walls went '
                          "missing, Downpour's boss, Hush, mass deaths, the title screen (tools/targeted_test.lua)")

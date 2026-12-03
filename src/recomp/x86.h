@@ -115,7 +115,13 @@ static inline uint32_t F2U(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static inline double Q2D(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
 static inline uint64_t D2Q(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
 
-static inline uint8_t X86_PARITY(uint32_t v) { return (uint8_t)(!__builtin_parity(v & 0xff)); }
+/* PF: the low byte has an even count of set bits. Folded to a nibble whose parity is the byte's, then looked up in
+   0x9669 (bit n set when n has an even count). __builtin_parity was a call into libgcc on the console (its -mcpu=cell
+   has no popcntb), past the end of the translated code: 2,563 call sites went through the linker's far-branch stubs. */
+static inline uint8_t X86_PARITY(uint32_t v) {
+    v = (v ^ (v >> 4)) & 0xf;
+    return (uint8_t)((0x9669u >> v) & 1);
+}
 
 /* x87 80-bit extended <-> double (the stack holds doubles) */
 static inline void WRF80(uint32_t a, double d) {

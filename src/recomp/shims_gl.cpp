@@ -514,6 +514,7 @@ struct AuditWindow {
     uint32_t fillMaxFrame;
     uint32_t pipes;                                 // pipelines made, and their ms
     double pipeMs;
+    uint32_t limit;                                 // "[N frames]": the window closes by itself after N (0: no limit)
     GlVkWork last;
 };
 static AuditWindow g_audit;
@@ -534,7 +535,8 @@ static void log_audit() {
 
 // A stress test (tools/stress_test.lua) closes each scenario's window with "audit: between". With ISAAC360_PROFILE=room
 // the scenario then gets its own samples (cleared as it starts, logged as it ends) and a GPU trace of the next frame,
-// outside every measured window.
+// outside every measured window. A mark ending in " [N frames]" closes by itself N frames later, as "between" would
+// (and ends a "count: on" window): for what no script runs through, such as the ending's video and credits.
 void gl_audit_mark(const char* what) {
     log_audit();
     const bool between = !strncmp(what, "between", 7);
@@ -554,13 +556,30 @@ void gl_audit_mark(const char* what) {
     g_audit = AuditWindow();
     g_audit.what = what;
     while (!g_audit.what.empty() && (g_audit.what.back() == '\n' || g_audit.what.back() == '\r')) g_audit.what.pop_back();
+    const size_t cap = g_audit.what.rfind(" [");
+    unsigned n = 0;
+    char tail[16] = "";
+    if (cap != std::string::npos && sscanf(g_audit.what.c_str() + cap, " [%u frame%15[^]]]", &n, tail) == 2 && n) {
+        g_audit.limit = n;
+        g_audit.what.erase(cap);
+    }
     memset(&g_audit.last, 0, sizeof(g_audit.last));
     if (gl_vk_enabled()) gl_vk_work(&g_audit.last);
     g_auditOn = true;
 }
 
+static void audit_frame_add(double work, double frameMs);
+
 static void audit_frame(double work, double frameMs) {
     if (!g_auditOn) return;
+    audit_frame_add(work, frameMs);
+    if (g_audit.limit && g_audit.frames >= g_audit.limit) {
+        gl_audit_mark("between");
+        recomp_count_mark(false, log_line);
+    }
+}
+
+static void audit_frame_add(double work, double frameMs) {
     AuditWindow& a = g_audit;
     ++a.frames;
     a.work += work;

@@ -4,7 +4,10 @@
 --   splitting chains (Soy and Almond Milk, Cricket's Body/The Parasite/Haemolacria/Lachryphagy/Compound Fracture,
 --   Godhead with Dead Onion), Ludovico and Mom's Knife builds, Ipecac, bomb tears (Dr. Fetus with every bomb item),
 --   Epic Fetus, C Section, Spirit Sword, a familiar army, a room crowded with enemies (and Brimstone through one),
---   Downpour's rain alone and with its Bubbles, Blurbs and Bloaties, and the Secret Exit opening beside a boss's item.
+--   Downpour's rain alone, with its Bubbles, Blurbs and Bloaties, with a crowd of its enemies and Brimstone, with
+--   fireplaces and a crowd and Technology, and its boss's fight; the Secret Exit opening beside a boss's item; mass
+--   death (a crowd cleared by the Necronomicon, the Death card and Mama Mega!); Mom's death and Mom's Heart's, with
+--   their gibs; and last the ending: the big chest opened, its video and the credits.
 -- Items come as the debug console gives them, unlocked or not. A new run, Normal or Hard (then seed GXX8 62M6), starts
 -- it; the player is unhurt and fires to the right: held down for tears and lasers, pressed and let go for the weapons
 -- that fire when let go (Brimstone, Tech X, Mom's Knife, Epic Fetus, Spirit Sword; each press as long as the last
@@ -12,14 +15,17 @@
 -- each update) or, where the enemies are the point, at waves that do. Each scenario's 10 s lie between "audit: <name>"
 -- and "audit: between": isaac360.log gets their line (the game's work and the GPU's a frame, average and worst, and
 -- the frames' own time and rate); "count: on"/"count: off" frame them for the PC's ISAAC360_COUNT_CALLS=mark, and
--- "shot: stress_<id>" keeps a picture of each as it ends. ~6 minutes. Appended to an overlay copy of the game's
+-- "shot: stress_<id>" keeps a picture of each as it ends. The ending's window, where no script runs, closes by itself
+-- after its 5400 frames ("[5400 frames]"). ~9 minutes, then the credits. Appended to an overlay copy of the game's
 -- resources/scripts/main.lua in save/overlay.
 local isaac360Stress = RegisterMod("isaac360 stress test", 1)
 local C = CollectibleType
 local S = {updates = -1, step = 0, label = "", seedTries = 0, needSeed = false, runs = 0, given = {}, targets = {},
-           waves = nil, waveEvery = 0, waveAt = 0}
+           waves = nil, waveEvery = 0, waveAt = 0, blasts = nil, blastAfter = 0, blastNext = 1, keepBoss = false,
+           killing = 0, killedBoss = false}
 local SEED = "GXX8 62M6"
 local HOLD = 300                                    -- updates each scenario is measured: 10 s
+local ONLY = nil                                    -- a scenario id ("s28"): the run starts there (trying one out)
 
 local function say(s)
     S.label = s
@@ -86,7 +92,39 @@ local function clear_room()
             e:Remove()
         end
     end
-    S.targets, S.waves = {}, nil
+    S.targets, S.waves, S.blasts, S.keepBoss, S.killing, S.killType = {}, nil, nil, false, 0, nil
+end
+-- lit fireplaces along the room's top and bottom rows, out of the line of fire
+local function spawn_fireplaces(n)
+    for i = 1, n do
+        local dx, dy = -3 + ((i - 1) % 4) * 2, i % 2 == 1 and -3 or 3
+        Isaac.Spawn(EntityType.ENTITY_FIREPLACE, 0, 0, at(dx, dy), Vector(0, 0), nil)
+    end
+end
+-- the level's boss room
+local function goto_boss()
+    local rooms = Game():GetLevel():GetRooms()
+    for i = 0, rooms.Size - 1 do
+        local d = rooms:Get(i)
+        if d and d.Data and d.Data.Type == RoomType.ROOM_BOSS then Game():ChangeRoom(d.SafeGridIndex) return end
+    end
+    say("no boss room on this floor")
+end
+-- the room's enemies killed each update (S.killing updates at most) until its boss is dead and nothing is left: a
+-- boss's death as when the player wins (Mom's Heart is out of reach in the ceiling at times; the enemies it calls go)
+local function kill_update()
+    if S.killing <= 0 then return end
+    S.killing = S.killing - 1
+    local alive = false
+    for _, e in ipairs(Isaac.GetRoomEntities()) do
+        -- a spawned boss goes even while it is out of sight (Mom between her stomps is no vulnerable enemy)
+        if (e:IsActiveEnemy(false) and e:IsVulnerableEnemy()) or (S.killType and e.Type == S.killType and not e:IsDead()) then
+            if e:IsBoss() or e.Type == S.killType then S.killedBoss = true end
+            e:Kill()
+            alive = true
+        end
+    end
+    if S.killedBoss and not alive then S.killing = 0 end
 end
 
 -- The fire button (the right stick pushed right, a pad macro beside the controller). The macro counts frames shown
@@ -161,6 +199,15 @@ end
 local CROWD = {{EntityType.ENTITY_ATTACKFLY, 0, 20}, {EntityType.ENTITY_GAPER, 0, 15}, {EntityType.ENTITY_SPIDER, 0, 10},
                {EntityType.ENTITY_CLOTTY, 0, 8}, {EntityType.ENTITY_POOTER, 0, 6}}
 local DOWNPOUR = {{EntityType.ENTITY_BUBBLES, 0, 6}, {EntityType.ENTITY_BLURB, 0, 6}, {EntityType.ENTITY_BLOATY, 0, 3}}
+local DOWNPOUR_CROWD = {{EntityType.ENTITY_BUBBLES, 0, 6}, {EntityType.ENTITY_BLURB, 0, 6},
+                        {EntityType.ENTITY_BLOATY, 0, 3}, {EntityType.ENTITY_DRIP, 0, 8},
+                        {EntityType.ENTITY_SPLURT, 0, 6}, {EntityType.ENTITY_WRAITH, 0, 3}}
+-- what clears a room at once, in turn
+local BLASTS = {
+    {"the Necronomicon", function() player():UseActiveItem(C.COLLECTIBLE_NECRONOMICON, 0, -1) end},
+    {"the Death card", function() player():UseCard(Card.CARD_DEATH, 0) end},
+    {"Mama Mega!", function() player():UseActiveItem(C.COLLECTIBLE_MAMA_MEGA, 0, -1) end},
+}
 
 -- each scenario: its name, the items given, how the player fires (hold unless "charge"), and how its room is filled
 -- (targets: pinned undying Fatties; wave: a wave of mortal enemies again every waveEvery updates); room and stage
@@ -217,6 +264,19 @@ local SCENARIOS = {
     {"s22 Downpour's rain with Bubbles, Blurbs and Bloaties: room 355 (Polyphemus)", {C.COLLECTIBLE_POLYPHEMUS},
         stage = "1c", room = "d.355", wave = DOWNPOUR, waveEvery = 150},
 }
+-- after s23 (their ids follow it, so the earlier ones keep theirs)
+local SCENARIOS_2 = {
+    {"s24 Downpour's rain with a crowd of its enemies (32 a wave) and Brimstone + Mutant Spider + 20/20",
+        {C.COLLECTIBLE_BRIMSTONE, C.COLLECTIBLE_MUTANT_SPIDER, C.COLLECTIBLE_20_20}, fire = "charge", stage = "1c",
+        room = "d.355", wave = DOWNPOUR_CROWD, waveEvery = 150},
+    {"s25 Downpour's rain, 8 fireplaces and a crowd (59 a wave) with Technology + Soy Milk + 20/20",
+        {C.COLLECTIBLE_TECHNOLOGY, C.COLLECTIBLE_SOY_MILK, C.COLLECTIBLE_20_20}, stage = "1c", room = "d.355",
+        fireplaces = 8, wave = CROWD, waveEvery = 150},
+    {"s26 Downpour's boss fight (its health kept full) with Polyphemus + 20/20",
+        {C.COLLECTIBLE_POLYPHEMUS, C.COLLECTIBLE_20_20}, stage = "1c", boss = true},
+    {"s27 mass death: a crowd of 59 cleared by the Necronomicon, the Death card and Mama Mega! in turn", {},
+        stage = "1", wave = CROWD, waveEvery = 90, blasts = BLASTS, blastAfter = 45},
+}
 
 -- the scenarios in turn: the last one's fire let go and its room emptied, its room again (a room line of its own),
 -- then its items, enemies and fire; 30 updates later (familiars out, costumes loaded) HOLD measured updates
@@ -228,15 +288,18 @@ local function scenario(sc)
         take_items()
         if sc.stage then Isaac.ExecuteCommand("stage " .. sc.stage) end
     end)
-    step(sc.stage and 60 or 10, nil, command("goto " .. (sc.room or "d.420")))
+    step(sc.stage and 60 or 10, nil, sc.boss and goto_boss or command("goto " .. (sc.room or "d.420")))
     step(45, nil, function()
         player().Position = at(-5, 0)
         give_items(sc[2])
         if sc.targets then spawn_targets(sc.targets) end
+        if sc.fireplaces then spawn_fireplaces(sc.fireplaces) end
         if sc.wave then
             S.waves, S.waveEvery, S.waveAt = sc.wave, sc.waveEvery, S.updates
+            S.blasts, S.blastAfter, S.blastNext = sc.blasts, sc.blastAfter or 0, 1
             spawn_wave(sc.wave)
         end
+        S.keepBoss = sc.boss or false
         fire_start(sc.fire or "hold")
     end)
     step(30, nil, function()
@@ -262,13 +325,7 @@ step(30, "s23 the Basement's boss killed, its item and the Secret Exit (Downpour
     take_items()
     Isaac.ExecuteCommand("stage 1")
 end)
-step(60, nil, function()
-    local rooms = Game():GetLevel():GetRooms()
-    for i = 0, rooms.Size - 1 do
-        local d = rooms:Get(i)
-        if d and d.Data and d.Data.Type == RoomType.ROOM_BOSS then Game():ChangeRoom(d.SafeGridIndex) return end
-    end
-end)
+step(60, nil, goto_boss)
 step(90, nil, function()
     Isaac.DebugString("audit: s23 the boss killed, its item and the Secret Exit appearing")
     Isaac.DebugString("count: on")
@@ -282,15 +339,56 @@ step(240, nil, function()
     Isaac.DebugString("audit: between")
     Isaac.DebugString("shot: stress_s23")
 end)
-step(10, "done: the scenarios' lines are in isaac360.log (audit ...)", function()
-    Isaac.DebugString("audit: end")
-    clear_room()
-    take_items()
+
+for _, sc in ipairs(SCENARIOS_2) do scenario(sc) end
+
+-- s28 and s29: a boss whose death is a big moment, its room's enemies killed until it dies, then HOLD updates of its
+-- death, gibs and what follows. Mom is spawned in the Basement's empty room: her first win in her own room, on
+-- Depths II, ends the run with the Epilogue (a fresh save's, as the stress test's is at first).
+local function boss_death(id, label, stage, spawn)
+    step(30, id .. " " .. label, function()
+        fire_stop()
+        clear_room()
+        take_items()
+        Isaac.ExecuteCommand("stage " .. stage)
+    end)
+    step(60, nil, spawn and command("goto d.420") or goto_boss)
+    if spawn then
+        step(45, nil, function()
+            player().Position = at(-5, 0)
+            Isaac.Spawn(spawn, 0, 0, at(2, 0), Vector(0, 0), nil)
+        end)
+    end
+    step(90, nil, function()
+        Isaac.DebugString("audit: " .. id .. " " .. label)
+        Isaac.DebugString("count: on")
+        S.killing, S.killedBoss, S.killType = 240, false, spawn
+    end)
+    step(HOLD, nil, function()
+        Isaac.DebugString("count: off")
+        Isaac.DebugString("audit: between")
+        Isaac.DebugString("shot: stress_" .. id)
+    end)
+end
+boss_death("s28", "Mom killed in the Basement's room 420: her death and its gibs", "1", EntityType.ENTITY_MOM)
+boss_death("s29", "Mom's Heart killed on Womb II: its death and its gibs", "8")
+-- s30, the last: the big chest Mom's Heart leaves, opened: the run ends with the ending's video and the credits, where
+-- no script runs, so its window closes by itself after 5400 frames (90 s)
+step(10, "s30 the ending: the big chest opened, its video and the credits (the last; the credits follow)", function()
+    for _, e in ipairs(Isaac.GetRoomEntities()) do
+        if e.Type == EntityType.ENTITY_PICKUP and e.Variant == PickupVariant.PICKUP_BIGCHEST then
+            Isaac.DebugString("audit: s30 the ending: the big chest opened, its video and the credits [5400 frames]")
+            Isaac.DebugString("count: on")
+            player().Position = e.Position
+            return
+        end
+    end
+    say("done: no big chest here, so no ending (the scenarios' lines are in isaac360.log)")
 end)
 
 local function reset()
     S.updates, S.step, S.label = -1, 0, ""
-    S.given, S.targets, S.waves = {}, {}, nil
+    S.given, S.targets, S.waves, S.blasts, S.keepBoss, S.killing = {}, {}, nil, nil, false, 0
     if F.mode then fire_stop() end
 end
 
@@ -316,6 +414,14 @@ isaac360Stress:AddCallback(ModCallbacks.MC_POST_GAME_STARTED, function(_, contin
     S.seedTries = 0
     S.runs = S.runs + 1
     S.updates, S.step = 0, 1
+    if ONLY then
+        for k, s in ipairs(steps) do
+            if s[2] and s[2]:sub(1, #ONLY + 1) == ONLY .. " " then
+                S.step, S.updates = k, k > 1 and steps[k - 1][1] or 0
+                break
+            end
+        end
+    end
     player():AddBombs(99)
     say("starting, run " .. S.runs .. " this session (about 6 minutes; the controller can be put down)")
 end)
@@ -344,6 +450,19 @@ isaac360Stress:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
         S.waveAt = S.updates
         spawn_wave(S.waves)
     end
+    -- the wave cleared at once, by each of the blasts in turn
+    if S.waves and S.blasts and S.updates - S.waveAt == S.blastAfter then
+        local b = S.blasts[S.blastNext]
+        S.blastNext = S.blastNext % #S.blasts + 1
+        Isaac.DebugString("isaac360 stress test: " .. b[1])
+        b[2]()
+    end
+    if S.keepBoss then
+        for _, e in ipairs(Isaac.GetRoomEntities()) do
+            if e:IsBoss() then e.HitPoints = e.MaxHitPoints end
+        end
+    end
+    kill_update()
     while S.step <= #steps and steps[S.step][1] <= S.updates do
         local s = steps[S.step]
         S.step = S.step + 1

@@ -1,10 +1,11 @@
-"""inline_hot: the translated functions a stress run calls most, for translate.py's inlining of hot leaves.
+"""inline_hot: the translated functions a stress run calls most, for translate.py's inlining of small hot functions.
 
     tools/perf/inline_hot.py <PC stress log with ISAAC360_COUNT_CALLS=mark> [--per 60] > tools/recomp/inline_hot.txt
 
 Each scenario's call-count window (stress_rank.py's pairing: the last window before its audit line) gives its top
 --per functions by calls a frame; the union, with each function's highest rate, is written most called first.
-translate.py inlines those that are leaves (no calls of any kind), small and not hooked; the rest it ignores.
+translate.py inlines those that are small, not hooked and make no tail jumps (their calls stay calls) into the hot
+callers of tools/recomp/hot_funcs.txt; the rest it ignores.
 """
 import argparse
 import re
@@ -46,7 +47,8 @@ def main():
             cur['funcs'].append((float(m.group(1)), m.group(2)))
     print('# The stress test\'s most called translated functions (tools/perf/inline_hot.py over a PC run with')
     print('# ISAAC360_COUNT_CALLS=mark ISAAC360_COUNT_SLOW_MS=0): address, calls a frame at most, in which scenario.')
-    print('# translate.py inlines the leaves among them into their callers (ISAAC360_INLINE_LEAVES=0: none).')
+    print('# translate.py inlines the small ones among them into the hot callers of hot_funcs.txt')
+    print('# (ISAAC360_INLINE_LEAVES=0: none).')
     for f, (rate, sid) in sorted(best.items(), key=lambda kv: -kv[1][0]):
         print('%s %8.0f %s' % (f[2:], rate, sid))
 

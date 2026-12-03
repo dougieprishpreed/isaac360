@@ -9,8 +9,10 @@
 #include <mutex>
 #include <stdio.h>
 #include <string.h>
+#include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 VFile* crt_host_file(uint32_t g);
 
@@ -310,6 +312,108 @@ void v_RTDynamicCast(X86* c) {
     RET_CDECL(c, 0);
 }
 
+// typeid(x).name()'s undecorated form, as vcruntime's undecorator writes it for the types a decorated type_info name
+// holds: classes, structs, unions and enums in their namespaces, the built-in types, pointers and arrays ("class
+// IsaacRepentancePlus::Entity_Effect [1024]"). false: a form it doesn't read (templates and the like).
+struct TypeNameReader {
+    const char* p;
+    bool number(uint32_t& v) {                       // '0'..'9' are 1..10; else hex digits 'A'..'P' to an '@'
+        if (*p >= '0' && *p <= '9') {
+            v = (uint32_t)(*p++ - '0') + 1;
+            return true;
+        }
+        v = 0;
+        while (*p >= 'A' && *p <= 'P') v = v * 16 + (uint32_t)(*p++ - 'A');
+        return *p++ == '@';
+    }
+    bool qualified(std::string& out) {               // name@ns@outer@@ -> outer::ns::name
+        std::vector<std::string> parts;
+        while (*p && *p != '@') {
+            if (*p == '?' || (*p >= '0' && *p <= '9')) return false;    // templates, back references
+            const char* at = strchr(p, '@');
+            if (!at) return false;
+            parts.push_back(std::string(p, at - p));
+            p = at + 1;
+        }
+        if (*p++ != '@' || parts.empty()) return false;
+        for (size_t i = parts.size(); i-- > 0;) out += parts[i] + (i ? "::" : "");
+        return true;
+    }
+    bool type(std::string& out) {
+        static const char* const kBasic = "C" "signed char\0" "D" "char\0" "E" "unsigned char\0" "F" "short\0"
+            "G" "unsigned short\0" "H" "int\0" "I" "unsigned int\0" "J" "long\0" "K" "unsigned long\0" "M" "float\0"
+            "N" "double\0" "O" "long double\0" "X" "void\0";
+        const char c = *p;
+        if (c == 'V' || c == 'U' || c == 'T') {
+            ++p;
+            out += c == 'V' ? "class " : c == 'U' ? "struct " : "union ";
+            return qualified(out);
+        }
+        if (c == 'W') {
+            if (!p[1]) return false;
+            p += 2;
+            out += "enum ";
+            return qualified(out);
+        }
+        if (c == '_') {
+            const char d = p[1];
+            p += 2;
+            out += d == 'N' ? "bool" : d == 'J' ? "__int64" : d == 'K' ? "unsigned __int64" : d == 'W' ? "wchar_t" : "";
+            return d == 'N' || d == 'J' || d == 'K' || d == 'W';
+        }
+        if (c == 'P' || c == 'Q') {                  // a pointer: P, then A (plain) or B (to const) and the type
+            const char q = p[1];
+            if (q != 'A' && q != 'B') return false;
+            p += 2;
+            std::string to;
+            if (!type(to)) return false;
+            out += to + (q == 'B' ? " const *" : " *");
+            return true;
+        }
+        if (!strncmp(p, "$$BY", 4)) {                // an array: the count of dimensions, each, then the element
+            p += 4;
+            uint32_t dims = 0;
+            if (!number(dims) || dims > 8) return false;
+            std::string sizes;
+            for (uint32_t i = 0; i < dims; ++i) {
+                uint32_t n = 0;
+                if (!number(n)) return false;
+                sizes += "[" + std::to_string(n) + "]";
+            }
+            if (!type(out)) return false;
+            out += " " + sizes;
+            return true;
+        }
+        for (const char* b = kBasic; *b; b += strlen(b) + 1)
+            if (*b == c) {
+                ++p;
+                out += b + 1;
+                return true;
+            }
+        return false;
+    }
+};
+
+// __std_type_info_name(__std_type_info_data* data, __type_info_node* root): data is {char* undecorated; char decorated[]}
+// (a type_info's words after its vtable). The name is made once and kept in data's first word, as vcruntime keeps it;
+// a form the reader doesn't know names the type by its decorated name. The game names types in its log only, such as
+// "Entity pool array %s is full" when 1,024 effects are out at once; with no shim that line stopped the game.
+void v_type_info_name(X86* c) {
+    const uint32_t data = ARG(c, 0);
+    uint32_t name = RD32(data);
+    if (!name) {
+        const std::string decorated = guest_str(data + 4);
+        std::string out;
+        TypeNameReader r = {decorated.c_str() + (decorated.compare(0, 1, ".") ? 0 : 1)};
+        if (!strncmp(r.p, "?A", 2)) r.p += 2;
+        if (!r.type(out) || *r.p) out = decorated;
+        name = guest_malloc((uint32_t)out.size() + 1);
+        memcpy(G(name), out.c_str(), out.size() + 1);
+        WR32(data, name);
+    }
+    RET_CDECL(c, name);
+}
+
 void v_CxxThrowException(X86* c) {
     // a C++ throw: logged with the type's name from its ThrowInfo; catching needs unwinding (docs/RECOMP_PLAN.md)
     uint32_t info = ARG(c, 1);
@@ -363,6 +467,7 @@ const ShimDef kCrt3[] = {
     {"vcruntime140.dll!__std_exception_copy", v_exception_copy}, {"vcruntime140.dll!__std_exception_destroy", v_exception_destroy},
     {"vcruntime140.dll!_CxxThrowException", v_CxxThrowException},
     {"vcruntime140.dll!__RTDynamicCast", v_RTDynamicCast},
+    {"vcruntime140.dll!__std_type_info_name", v_type_info_name},
 };
 }
 

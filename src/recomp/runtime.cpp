@@ -1542,6 +1542,7 @@ static void profile_thread(void*) {
 static bool g_countSlow;
 static bool g_countMark = false;                   // ISAAC360_COUNT_CALLS=mark (recomp_count_mark)
 static bool g_countIncl = false;                   // ISAAC360_COUNT_INCL=1: inclusive counts (count_incl)
+static const char* g_countFile = 0;                 // ISAAC360_COUNT_FILE: the run's counts (count_file_write)
 static bool g_countOn = false;
 void recomp_profile_start() {
 #if defined(_WIN32)
@@ -1550,6 +1551,7 @@ void recomp_profile_start() {
     g_countMark = counting && !strcmp(counting, "mark");
     g_countSlow = counting && (!strcmp(counting, "slow") || g_countMark);
     g_countIncl = getenv("ISAAC360_COUNT_INCL") && atoi(getenv("ISAAC360_COUNT_INCL")) != 0;
+    g_countFile = x86_counting && getenv("ISAAC360_COUNT_FILE") && *getenv("ISAAC360_COUNT_FILE") ? getenv("ISAAC360_COUNT_FILE") : 0;
 #endif
     const char* mode = getenv("ISAAC360_PROFILE");
     if (!mode) return;
@@ -1719,8 +1721,35 @@ static void count_incl(X86* c, uint32_t fn) {
     }
 }
 
+// ISAAC360_COUNT_FILE=<path> (with ISAAC360_COUNT_CALLS): every function the main thread entered in the whole run, with
+// its entries in all and inside the marked windows, rewritten at each window's end and each 600-frame dump. From
+// these tools/perf/hot_order.py makes tools/recomp/hot_funcs.txt: the console's hot code, linked together (the
+// console build's link order) and the only callers translate.py inlines into.
+static CallCount g_runCalls[kCountSlots], g_runMarked[kCountSlots];
+
+static void count_file_write() {
+#if defined(_WIN32)
+    if (!g_countFile) return;
+    std::map<uint32_t, std::pair<uint32_t, uint32_t> > all;
+    for (uint32_t i = 0; i < kCountSlots; ++i)
+        if (g_runCalls[i].fn) all[g_runCalls[i].fn].first = g_runCalls[i].n;
+    for (uint32_t i = 0; i < kCountSlots; ++i)
+        if (g_runMarked[i].fn) all[g_runMarked[i].fn].second = g_runMarked[i].n;
+    FILE* f = fopen(g_countFile, "w");
+    if (!f) return;
+    fprintf(f, "# function, entries in the run, entries in the marked windows (ISAAC360_COUNT_FILE)\n");
+    for (std::map<uint32_t, std::pair<uint32_t, uint32_t> >::const_iterator it = all.begin(); it != all.end(); ++it)
+        fprintf(f, "%x %u %u\n", it->first, it->second.first, it->second.second);
+    fclose(f);
+#endif
+}
+
 extern "C" void x86_count_enter(X86* c, uint32_t fn) {
     if (!recomp_is_main_cpu(c)) return;
+    if (g_countFile) {
+        count_into(g_runCalls, fn, 1, 0);
+        if (g_countOn) count_into(g_runMarked, fn, 1, 0);
+    }
     if (g_countMark && !g_countOn) return;
     if (g_countIncl) count_incl(c, fn);
     if (g_countSlow) {
@@ -1738,6 +1767,7 @@ void recomp_count_mark(bool on, void (*line)(const char*)) {
     if (!g_countMark || on == g_countOn) return;
     g_countOn = on;
     if (on) return;
+    count_file_write();
     recomp_count_dump(1, line);
     memset(g_callCounts, 0, sizeof(g_callCounts));
     if (g_countIncl) {
@@ -1777,6 +1807,7 @@ void recomp_count_frame(double workMs) {
 void recomp_count_dump(uint32_t frames, void (*line)(const char*)) {
 #if defined(_WIN32)
     if (!x86_counting || !frames) return;
+    if (!g_countMark) count_file_write();
     if (g_countSlow) {                              // the run's slow frames so far, averaged over them
         if (!g_slowCounted) return;
         if (g_countMark) {                          // a window's totals
