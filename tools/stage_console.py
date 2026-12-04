@@ -53,6 +53,20 @@ DLLS = os.path.join(ROOT, 'build', 'recomp', 'dlls')
 CONVERTED_ARCHIVES = ['sfx.a', 'afterbirth.a', 'afterbirthp.a', 'repentance.a']
 
 
+FATX_NAME_MAX = 42
+
+
+def fatx_long_names(out):
+    """The staged folder's names over 42 characters: the console's own hard drive (FATX) holds no longer one, so a
+    folder that runs from a FAT32 USB drive could not be copied there (Cuphead360 issue #2)."""
+    long = []
+    for root, dirs, files in os.walk(out):
+        for name in dirs + files:
+            if len(name) > FATX_NAME_MAX:
+                long.append(os.path.relpath(os.path.join(root, name), out))
+    return long
+
+
 def copy_if_changed(src, dst):
     if os.path.isfile(dst) and os.path.getsize(dst) == os.path.getsize(src) and \
             int(os.path.getmtime(dst)) >= int(os.path.getmtime(src)):
@@ -203,6 +217,10 @@ def main():
         set_arg_line(args_file, 'ISAAC360_PROFILE=room', True)
     with open(os.path.join(args.out, 'README.txt'), 'w', newline='\r\n') as f:
         f.write(README)
+    long = fatx_long_names(args.out)
+    if long:
+        raise SystemExit('staged, but %d names are over %d characters, which the console\'s hard drive (FATX) can\'t '
+                         'hold:\n  %s' % (len(long), FATX_NAME_MAX, '\n  '.join(long[:20])))
     print('staged', os.path.abspath(args.out))
 
 

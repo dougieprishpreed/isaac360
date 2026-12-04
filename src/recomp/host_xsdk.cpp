@@ -541,8 +541,8 @@ void AskReport(int still, uint32_t frame, int quit) {
 void* Watchdog(void*) {
     xsdk_thread_move(5);
     static const int quitAfterS = getenv("ISAAC360_STALL_QUIT_S") ? atoi(getenv("ISAAC360_STALL_QUIT_S")) : 60;
-    uint32_t last = gl_frame_count();
-    int still = 0, quitHeld = 0, quitWaited = 0;
+    uint32_t last = gl_frame_count(), guideLast = last;
+    int still = 0, quitHeld = 0, quitWaited = 0, guideStill = 0;
     for (;;) {
         timespec ts = {0, 100000000};
         nanosleep(&ts, 0);
@@ -563,6 +563,10 @@ void* Watchdog(void*) {
         if (g_quitRequested.load() && ++quitWaited > 30) EndTitle(still, gl_frame_count(), -1, 0);
         ++g_watchdogTicks;
         uint32_t f = gl_frame_count();
+        // the Guide open while frames have stopped: the last picture shown again (shims_gl.cpp keep-alive)
+        guideStill = f != guideLast ? 0 : guideStill + 100;
+        guideLast = f;
+        gl_keep_alive_ask(guide && guideStill >= 300);
         if (f != last || guide) {                    // the Guide open: the game may wait for it
             // the frame lines' lowest free memory, loads included; not while frames stop, so a stall never waits here
             // on the kernel's memory statistics

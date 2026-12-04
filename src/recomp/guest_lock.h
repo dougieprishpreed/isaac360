@@ -21,7 +21,8 @@ enum { kLockWaiting = 1u, kLockBiased = 2u };       // the word: owner id << 2 |
 extern uint32_t g_lockMainId;                       // the main thread's GuestThread::id (0 until it runs)
 // what the main thread does between its lock operations and in clock reads (guest_lock_serve): hand over the locks
 // another thread waits for, and the loading screen's frames (shims_gl.cpp) while it is up
-enum { kChoreLocks = 1u, kChoreFrames = 2u };
+// kChorePresent: the Guide is open and frames have stopped; the last picture is shown again (shims_gl.cpp keep-alive)
+enum { kChoreLocks = 1u, kChoreFrames = 2u, kChorePresent = 4u };
 extern std::atomic<uint32_t> g_mainChores;
 void guest_lock_serve();                            // the main thread: its chores
 void guest_main_frames_chore(void (*fn)());         // the main thread: fn as a chore from now on (0: none)

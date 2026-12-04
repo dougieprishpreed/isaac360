@@ -95,6 +95,7 @@ void gl_vk_record_frames(bool on);
 bool gl_vk_last_frame_samples(uint32_t texture);   // the last whole frame drew with it
 bool gl_vk_texture_exists(uint32_t texture);
 bool gl_vk_replay_waits();                   // a target's depth is in use: try the replay at a later chance
+bool gl_vk_present_again();                  // the default framebuffer presented again mid-frame (the keep-alive)
 bool gl_vk_replay(const uint32_t* from, const uint32_t* to, int n);
 
 #endif

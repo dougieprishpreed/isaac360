@@ -1,7 +1,7 @@
 # The console's hot code (tools/perf/hot_order.py over PC runs with ISAAC360_COUNT_CALLS and
-# ISAAC360_COUNT_FILE): address, entries in the stress test's windows, entries in the whole run. Linked first,
-# in this order (tools/xsdk/recomp/CMakeLists.txt); translate.py inlines its hot small functions only into
-# these. 2301 functions, 12.5 MB of console code.
+# ISAAC360_COUNT_FILE): address, entries in the stress test's windows, entries in the whole run. Linked in
+# this order in the middle of .text (tools/xsdk/recomp/CMakeLists.txt; each in its own .text.hot. section,
+# translate.py X86_HOT); translate.py inlines its hot small functions only into these. 2301 functions, 13.3 MB of console code.
 aefe20 641109731 1038296806
 a266a0 320554817 519145648
 4288a0 50471192 66555177
@@ -2303,3 +2303,32 @@ d59db0 0 2189
 d5b3e0 0 2102
 d5b4f0 0 2102
 7507d0 0 2072
+# The translated files whose cold code is linked ahead of the hot code, so the hot code and the runtime
+# lie near the middle of .text (23.5 MB of its 70.4):
+cold f000.c.obj
+cold f001.c.obj
+cold f002.c.obj
+cold f003.c.obj
+cold f004.c.obj
+cold f005.c.obj
+cold f006.c.obj
+cold f007.c.obj
+cold f008.c.obj
+cold f009.c.obj
+cold f010.c.obj
+cold f011.c.obj
+cold f012.c.obj
+cold f013.c.obj
+cold f014.c.obj
+cold f015.c.obj
+cold f016.c.obj
+cold f017.c.obj
+cold f018.c.obj
+cold f019.c.obj
+cold f020.c.obj
+cold f021.c.obj
+cold f022.c.obj
+cold f023.c.obj
+cold f024.c.obj
+cold f025.c.obj
+cold f026.c.obj

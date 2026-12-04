@@ -190,6 +190,12 @@ def convert(game, out):
             f.write('--mem 320\n')
     with open(os.path.join(out, 'README.txt'), 'w', newline='\r\n') as f:
         f.write(stage_console.README)
+    long = stage_console.fatx_long_names(out)
+    if long:
+        print('Warning: %d names are longer than %d characters. The folder runs from a USB drive, but it can\'t be '
+              'copied to the Xbox 360\'s hard drive:' % (len(long), stage_console.FATX_NAME_MAX))
+        for name in long[:20]:
+            print('  ' + name)
     print('Done in %.0f s.' % (time.time() - t0))
     if not os.path.isfile(os.path.join(out, 'default.xex')):
         print('Now put your default.xex in %s, then copy the folder to your Xbox 360\'s drive.' % out)

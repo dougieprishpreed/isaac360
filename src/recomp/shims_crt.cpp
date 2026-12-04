@@ -720,8 +720,8 @@ void s_pow(X86* c) { c->x[0].d[0] = pow(c->x[0].d[0], c->x[1].d[0]); RET_CDECL(c
 // _CIatan2/_CIfmod: arguments on the x87 stack (ST1 op ST0), result in ST0
 void s_CIatan2(X86* c) { double x = X87_POP(c); ST(0) = atan2(ST(0), x); RET_CDECL(c, c->r[0]); }
 void s_CIfmod(X86* c) { double y = X87_POP(c); ST(0) = fmod(ST(0), y); RET_CDECL(c, c->r[0]); }
-void s_ceil(X86* c) { RET_ST0(c, ceil(ARGD(c, 0))); }
-void s_floor(X86* c) { RET_ST0(c, floor(ARGD(c, 0))); }
+void s_ceil(X86* c) { RET_ST0(c, x86_ceil(ARGD(c, 0))); }       // x86.h: no library call on the console
+void s_floor(X86* c) { RET_ST0(c, x86_floor(ARGD(c, 0))); }
 void s_ldexp(X86* c) { RET_ST0(c, ldexp(ARGD(c, 0), (int)ARG(c, 2))); }
 void s_modf(X86* c) {
     double ip;

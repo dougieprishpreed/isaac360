@@ -123,6 +123,26 @@ static inline uint8_t X86_PARITY(uint32_t v) {
     return (uint8_t)((0x9669u >> v) & 1);
 }
 
+/* floor and ceil in float registers: the console's -mcpu=cell has no frim/frip, so libm's were software (the double's
+   bits taken apart through memory) behind a call. Exact for every double in round-to-nearest, the host's mode (the
+   guest's control words are emulated): NaN, infinities and |x| >= 2^52 are their own, a zero keeps its sign, the rest
+   round through 2^52 and step back. Checked bit for bit against floor and ceil on 2 million doubles. */
+static inline double x86_floor(double x) {
+    const double big = 4503599627370496.0;
+    if (!(fabs(x) < big) || x == 0.0) return x;
+    double t = x < 0.0 ? (x - big) + big : (x + big) - big;
+    return t > x ? t - 1.0 : t;
+}
+static inline double x86_ceil(double x) { return -x86_floor(-x); }
+/* round to the nearest, halves to even (nearbyint in round-to-nearest) and toward zero (trunc), the same way */
+static inline double x86_nearbyint(double x) {
+    const double big = 4503599627370496.0;
+    if (!(fabs(x) < big) || x == 0.0) return x;
+    double t = x < 0.0 ? (x - big) + big : (x + big) - big;
+    return t == 0.0 ? (x < 0.0 ? -0.0 : 0.0) : t;     /* x is no zero here: a result of zero takes its sign */
+}
+static inline double x86_trunc(double x) { return x < 0.0 ? x86_ceil(x) : x86_floor(x); }
+
 /* x87 80-bit extended <-> double (the stack holds doubles) */
 static inline void WRF80(uint32_t a, double d) {
     uint64_t u = D2Q(d);
@@ -336,7 +356,7 @@ void x86_trace_leave(X86* c, uint32_t fn, uint32_t eax);
 uint32_t x86_div_check(X86* c, uint32_t eip);
 /* float -> int32 as x86 converts: out of range and NaN give 0x80000000 */
 static inline uint32_t x86_f2i_trunc(double v) { return (v != v || v >= 2147483648.0 || v < -2147483648.0) ? 0x80000000u : (uint32_t)(int32_t)v; }
-static inline uint32_t x86_f2i_round(double v) { return (v != v || v >= 2147483647.5 || v < -2147483648.5) ? 0x80000000u : (uint32_t)(int32_t)nearbyint(v); }
+static inline uint32_t x86_f2i_round(double v) { return (v != v || v >= 2147483647.5 || v < -2147483648.5) ? 0x80000000u : (uint32_t)(int32_t)x86_nearbyint(v); }
 /* fist/fistp/fisttp of an already rounded value: out of range or NaN stores x86's "integer indefinite" (C's cast
  * is undefined there, and PowerPC saturates) */
 static inline uint16_t x86_fist16(double v) { return (v != v || v >= 32768.0 || v < -32768.0) ? 0x8000u : (uint16_t)(int16_t)v; }
@@ -358,7 +378,12 @@ static inline uint64_t x86_f2d_bits(uint32_t f) {
     return sign | ((uint64_t)(e - 127 + 1023) << 52) | ((uint64_t)m << 29);
 }
 static inline double x86_x87_round(X86* c, double v) {
-    switch ((c->fcw >> 10) & 3) { case 0: return nearbyint(v); case 1: return floor(v); case 2: return ceil(v); default: return trunc(v); }
+    switch ((c->fcw >> 10) & 3) {
+    case 0: return x86_nearbyint(v);
+    case 1: return x86_floor(v);
+    case 2: return x86_ceil(v);
+    default: return x86_trunc(v);
+    }
 }
 
 typedef void (*X86Func)(X86* c);

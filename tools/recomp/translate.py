@@ -13,6 +13,7 @@ import argparse
 import re
 import json
 import os
+import struct
 import sys
 from collections import defaultdict, Counter
 
@@ -45,6 +46,8 @@ POISON, PRESERVE = REGCHECK == '1', REGCHECK == '2'
 FAST = not (POISON or PRESERVE) and os.environ.get('ISAAC360_FAST_CALLS', '1') != '0'
 # Scalar floats in VMX on the console (x86.h's XS, Fn.sse_scalar); ISAAC360_SCALAR_FLOATS=0 keeps lane 0 in X86Xmm.
 SFO = os.environ.get('ISAAC360_SCALAR_FLOATS', '1') != '0'
+# SSE double operands from the image's constant data as values (Fn.ro_double); ISAAC360_FOLD_DOUBLES=0: loaded
+FOLD_DOUBLES = os.environ.get('ISAAC360_FOLD_DOUBLES', '1') != '0'
 TRACE =set(int(x, 16) for x in os.environ.get('ISAAC360_TRACE_FUNCS', '').split(',') if x)
 
 # Instructions of isaac-ng.exe replaced by other C (the exe only, TAG ''): address -> code.
@@ -128,17 +131,22 @@ def _addresses(name):
     if os.path.exists(path):
         for line in open(path, encoding='utf-8-sig'):
             line = line.split('#', 1)[0].split()
-            if line:
+            if line and re.fullmatch(r'[0-9a-f]+', line[0]):      # hot_funcs.txt's "cold fNNN" lines are the link's
                 out.add(int(line[0], 16))
     return out
 
 
+# The console's hot code (hot_funcs.txt): each such function in a section of its own name, .text.hot.F_x_f (X86_HOT,
+# xsdk's GCC only), which the link places in the middle of .text with the translated files' cold code on either side
+# (tools/xsdk/recomp/CMakeLists.txt): a rule for a whole file put ahead of them can't take them along
+HOT_FUNCS = _addresses('hot_funcs.txt')
 if os.environ.get('ISAAC360_INLINE_LEAVES', '1') != '0':
     INLINE_HOT = _addresses('inline_hot.txt')
-    HOT_CALLERS = _addresses('hot_funcs.txt')
+    HOT_CALLERS = HOT_FUNCS
+# x86.h's x86_floor/x86_ceil: libm's are software calls on the console (no frim/frip in -mcpu=cell), bit for bit the same
 INLINE_MATH = {} if os.environ.get('ISAAC360_INLINE_MATH', '1') == '0' else {
-    'floor': 'X87_PUSH(c,floor(Q2D(RD64(esp))));',
-    'ceil': 'X87_PUSH(c,ceil(Q2D(RD64(esp))));',
+    'floor': 'X87_PUSH(c,x86_floor(Q2D(RD64(esp))));',
+    'ceil': 'X87_PUSH(c,x86_ceil(Q2D(RD64(esp))));',
 }
 # HOST_V175's entries at their Repentance+ addresses (game_addrs.h has the runtime's own): each function compared with
 # v1.7.5's (the same code but for register choices and its callees' addresses; the Mutex's ready flag is now bit 0)
@@ -1459,13 +1467,51 @@ class Fn:
 
     # ------------------------------------------------------------------ SSE
     def xsrc(self, ins, i, bits):
-        """Source operand i as an X86Xmm lvalue/temporary name; memory is loaded into a temporary s_."""
+        """Source operand i as an X86Xmm lvalue/temporary name; memory is loaded into a temporary s_ (a double from the
+        image's constant data as its value: ro_double)."""
         if ins.op_kind(i) == OK.REGISTER:
             return None, self.xmm(ins, i)
         a = self.ea(ins)
         if bits == 32: return 'X86Xmm s_;s_.u[0]=RD32(%s);' % a, 's_'
-        if bits == 64: return 'X86Xmm s_;s_.q[0]=RD64(%s);' % a, 's_'
+        if bits == 64:
+            k = self.ro_double(ins, a)
+            if k is not None:
+                return 'X86Xmm s_;s_.d[0]=%s;' % k, 's_'
+            return 'X86Xmm s_;s_.q[0]=RD64(%s);' % a, 's_'
         return 'X86Xmm s_;RDX(%s,&s_);' % a, 's_'
+
+    # A double from the image's constant data, as a value: on the console a load of the game's little-endian double
+    # goes through a GPR and memory into a float register (a load-hit-store), where a constant is a plain lfd from
+    # .rodata. An absolute address becomes its double; [r*8+K] over a two-entry table (MSVC's unsigned-int conversion:
+    # shr r,31 then addsd xmm,[r*8+K] with K = {0.0, 2^32}) a select of the two, the load kept for any other r.
+    @staticmethod
+    def double_literal(q):
+        d = struct.unpack('<d', struct.pack('<Q', q))[0]
+        if d != d or d in (float('inf'), float('-inf')):
+            return 'Q2D(0x%xull)' % q
+        return d.hex()
+
+    def ro_q(self, ins, off=0):
+        lo, hi = self.ro_const(ins, off), self.ro_const(ins, off + 4)
+        return None if lo is None or hi is None else hi << 32 | lo
+
+    def ro_double(self, ins, ea):
+        if getattr(self, 'no_fold', False) or not FOLD_DOUBLES:
+            return None
+        q = self.ro_q(ins)
+        if q is not None:
+            return self.double_literal(q)
+        if (ins.memory_base == R.NONE and ins.memory_index_scale == 8 and ins.memory_index in GPR32 and
+                ins.memory_segment not in (R.FS, R.GS)):
+            k = ins.memory_displacement & 0xffffffff
+            lo, hi = self.tr.img.ro_u32(k), self.tr.img.ro_u32(k + 4)
+            lo2, hi2 = self.tr.img.ro_u32(k + 8), self.tr.img.ro_u32(k + 12)
+            if None in (lo, hi, lo2, hi2) or k in self.tr.imports:
+                return None
+            r = GPR32[ins.memory_index]
+            return '((%s)<=1u?((%s)?%s:%s):Q2D(RD64(%s)))' % (r, r, self.double_literal(hi2 << 32 | lo2),
+                                                              self.double_literal(hi << 32 | lo), ea)
+        return None
 
     def sse(self, va, ins, name, cname, need):
         if name.startswith('V'):
@@ -1503,7 +1549,11 @@ class Fn:
             return '%s.u[0]=%s.u[0];' % (dst(), self.xmm(ins, 1))
         if mn == M.MOVSD and cname.startswith('MOVSD_XMM'):
             if k0 == OK.MEMORY: return 'WR64(%s,%s.q[0]);' % (self.ea(ins), self.xmm(ins, 1))
-            if k1 == OK.MEMORY: return '{X86Xmm* d_=&%s;d_->q[0]=RD64(%s);d_->q[1]=0;}' % (dst(), self.ea(ins))
+            if k1 == OK.MEMORY:
+                q = self.ro_q(ins) if FOLD_DOUBLES and not getattr(self, 'no_fold', False) else None
+                if q is not None:                                     # a constant of the image (ro_double)
+                    return '{X86Xmm* d_=&%s;d_->q[0]=0x%xull;d_->q[1]=0;}' % (dst(), q)
+                return '{X86Xmm* d_=&%s;d_->q[0]=RD64(%s);d_->q[1]=0;}' % (dst(), self.ea(ins))
             return '%s.q[0]=%s.q[0];' % (dst(), self.xmm(ins, 1))
         if mn == M.MOVD:
             if k0 == OK.REGISTER and ins.op0_register in XMM:
@@ -1773,7 +1823,7 @@ class Fn:
         if mn in (M.FIST, M.FISTP, M.FISTTP):
             n, a = self.fmem(ins)
             pop = 'X87_POP(c);' if mn != M.FIST else ''
-            conv = 'x86_x87_round(c,ST(0))' if mn != M.FISTTP else 'trunc(ST(0))'
+            conv = 'x86_x87_round(c,ST(0))' if mn != M.FISTTP else 'x86_trunc(ST(0))'
             w = {2: 'WR16(%s,x86_fist16(%s));', 4: 'WR32(%s,x86_fist32(%s));', 8: 'WR64(%s,x86_fist64(%s));'}[n] % (a, conv)
             return w + pop
         if mn in (M.FLD1, M.FLDZ, M.FLDPI, M.FLDL2E, M.FLDLN2, M.FLDL2T, M.FLDLG2):
@@ -1810,7 +1860,7 @@ class Fn:
         if mn == M.FPTAN: return 'ST(0)=tan(ST(0));X87_PUSH(c,1.0);'
         if mn == M.FPATAN: return '{double y_=ST(1),x_=ST(0);X87_POP(c);ST(0)=atan2(y_,x_);}'
         if mn == M.FRNDINT: return 'ST(0)=x86_x87_round(c,ST(0));'
-        if mn == M.FSCALE: return 'ST(0)=ldexp(ST(0),(int)trunc(ST(1)));'
+        if mn == M.FSCALE: return 'ST(0)=ldexp(ST(0),(int)x86_trunc(ST(1)));'
         if mn == M.F2XM1: return 'ST(0)=exp2(ST(0))-1.0;'
         if mn == M.FYL2X: return '{double x_=ST(0);X87_POP(c);ST(0)=ST(0)*log2(x_);}'
         if mn == M.FPREM or mn == M.FPREM1: return 'ST(0)=fmod(ST(0),ST(1));c->fsw&=~0x400;'
@@ -2029,10 +2079,11 @@ class Fn:
                     if host else '')
             # everything but the entry, for share_regions: equal for each entry of a region, one body serves them all
             self.shared = None if host or keep or self.start in TRACE else (self.xdecls(), '\n'.join(lines))
-            src = pre + 'uint64_t %s_f(X86* X86_RESTRICT c,uint32_t ecx,uint32_t esp){%sREGSF();X86_ENTER(c,0x%xu);%s\n%s%s%s\n' \
-                        'return X86_CRV(c);\n}\n' % (name, hook, self.start, self.xdecls(), keep, entry,
-                                                     '\n'.join(lines))
-            src += 'void %s(X86* c){%s_f(c,c->r[1],c->r[4]);}\n' % (name, name)
+            hot = self.start in HOT_FUNCS and not TAG
+            src = pre + ('X86_HOT("%s_f") ' % name if hot else '') + \
+                'uint64_t %s_f(X86* X86_RESTRICT c,uint32_t ecx,uint32_t esp){%sREGSF();X86_ENTER(c,0x%xu);%s\n%s%s%s\n' \
+                'return X86_CRV(c);\n}\n' % (name, hook, self.start, self.xdecls(), keep, entry, '\n'.join(lines))
+            src += ('X86_HOT("%s") ' % name if hot else '') + 'void %s(X86* c){%s_f(c,c->r[1],c->r[4]);}\n' % (name, name)
             return src, unhandled
         src = pre + 'void %s(X86* c){%sREGS();X86_ENTER(c,0x%xu);%s\n%s%s%s\n}\n' % (
             name, hook, self.start, self.xdecls(), keep, entry, '\n'.join(lines))
@@ -2196,6 +2247,12 @@ PRELUDE = '''#include "x86.h"
 #else
 #define X86_INLINE static inline __attribute__((always_inline))
 #endif
+/* the console's hot code in sections of their own name (translate.py HOT_FUNCS) */
+#if defined(__XSDK__)
+#define X86_HOT(n) __attribute__((section(".text.hot." n)))
+#else
+#define X86_HOT(n)
+#endif
 #define REGSF() uint8_t* const mem_=g_mem;(void)mem_;uint32_t eax=c->r[0],edx=c->r[2],ebx=c->r[3],ebp=c->r[5],esi=c->r[6],edi=c->r[7];\\
     uint8_t cf=c->cf,pf=c->pf,af=c->af,zf=c->zf,sf=c->sf,of=c->of;(void)cf;(void)pf;(void)af;(void)zf;(void)sf;(void)of
 #define X86_RV(a, s) (((uint64_t)(uint32_t)(s) << 32) | x86_zext32(a))
@@ -2350,10 +2407,12 @@ def main():
         total.update(unh)
         if s in tr.inline:
             head = 'uint64_t F_%x_f(X86* X86_RESTRICT c,uint32_t ecx,uint32_t esp){' % s
-            end = src.index('\nvoid F_%x(X86* c){' % s)
-            assert src.startswith(head), 'F_%x: no inline copy' % s
+            body = src[len('X86_HOT("F_%x_f") ' % s):] if src.startswith('X86_HOT(') else src
+            end = body.index('\nX86_HOT("F_%x") void F_%x(X86* c){' % (s, s)) if s in HOT_FUNCS else \
+                body.index('\nvoid F_%x(X86* c){' % s)
+            assert body.startswith(head), 'F_%x: no inline copy' % s
             inline_src[s] = 'X86_INLINE uint64_t F_%x_fi(X86* X86_RESTRICT c,uint32_t ecx,uint32_t esp){' % s + \
-                src[len(head):end + 1]
+                body[len(head):end + 1]
         chunk.append(src)
         decls.append('void F_%x(X86* c);' % s)
         if len(chunk) >= args.per_file:

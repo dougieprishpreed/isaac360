@@ -29,6 +29,7 @@
 #include "runtime.h"
 #include "game_addrs.h"
 #include "gl_vk.h"
+#include "guest_lock.h"
 #include "lz.h"
 #include <algorithm>
 #include <stdio.h>
@@ -411,6 +412,8 @@ bool same_pixels(const CachedImage& img, uint32_t buf) {
 
 // ImagePng's decode (F_a64a50: this ecx, the stream, a word; ret 8): a cached file's image made without the file
 extern "C" int hle_image_decode(X86* c) {
+    // the main thread's chores (guest_lock.h) at each image too: the start-up reads images for seconds between frames
+    if (g_mainChores.load(std::memory_order_relaxed) && guest_thread(c)->id == g_lockMainId) guest_lock_serve();
     if (!budget() || !gl_vk_enabled()) return 0;    // a hit leaves the buffer unwritten: gl_vk's named textures only
     const uint32_t self = c->r[1], esp = c->r[4], stream = RD32(esp + 4);
     if (!self || RD32(self) != kImagePngVtable) return 0;

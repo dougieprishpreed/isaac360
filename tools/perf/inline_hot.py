@@ -9,6 +9,7 @@ callers of tools/recomp/hot_funcs.txt; the rest it ignores.
 """
 import argparse
 import re
+import sys
 
 AUDIT = re.compile(r'audit (.+?): (\d+) frames; game work')
 WINDOW = re.compile(r"calls: a marked window's (\d+) slow frames, totals:")
@@ -21,6 +22,7 @@ def main():
     ap.add_argument('log')
     ap.add_argument('--per', type=int, default=60)
     args = ap.parse_args()
+    sys.stdout.reconfigure(newline='\n')            # the list is committed with LF lines
     best = {}
     cur, last = None, None
     for raw in open(args.log, encoding='utf-8', errors='replace'):

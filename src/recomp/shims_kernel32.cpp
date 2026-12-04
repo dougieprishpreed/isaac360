@@ -71,6 +71,7 @@ void guest_lock_serve() {
         serve_listed();
     }
     if ((chores & kChoreFrames) && g_framesChore) g_framesChore();
+    if (chores & kChorePresent) gl_keep_alive_chore();
 }
 
 void (*guest_main_frames_chore_now())() { return g_framesChore; }

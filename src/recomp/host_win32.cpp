@@ -185,9 +185,18 @@ static DWORD WINAPI watchdog(void*) {
     int still = 0;
     static const uint32_t reserveTest = getenv("ISAAC360_RESERVE_TEST") ? (uint32_t)atoi(getenv("ISAAC360_RESERVE_TEST")) : 0;
     bool reserveTested = false;
+    // ISAAC360_KEEPALIVE_TEST=1: the console's Guide keep-alive (host_xsdk.cpp) as if the Guide were always open
+    static const bool keepAliveTest = getenv("ISAAC360_KEEPALIVE_TEST") && atoi(getenv("ISAAC360_KEEPALIVE_TEST"));
+    uint32_t keepLast = last;
+    int keepStill = 0;
     for (;;) {
         Sleep(100);
         uint32_t f = gl_frame_count();
+        if (keepAliveTest) {
+            keepStill = f != keepLast ? 0 : keepStill + 100;
+            keepLast = f;
+            gl_keep_alive_ask(keepStill >= 300);
+        }
         if (reserveTest && !reserveTested && f >= reserveTest && g_hostReserveRelease) {
             reserveTested = true;
             recomp_log("test: the emergency reserve given away at frame %u (%s)", f,

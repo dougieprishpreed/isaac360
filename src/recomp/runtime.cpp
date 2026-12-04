@@ -195,11 +195,34 @@ std::vector<std::string> recomp_host_dirs(const std::string& p) {
 // the last seconds of the log (console boot 45 ended at a Continue's load with not one of the watchdog's lines, which
 // it logs every 5 s without frames). The writer flushes the file to the drive (fsync: NtFlushBuffersFile) a second
 // after it last wrote, or at once after a line that begins "watchdog" or "FATAL".
+// During play the lines wait (ISAAC360_LOG_HOLD=1, the console's default): a write and its flush share the USB drive
+// with the game's music stream and loads (xsdk-logging-costs: real 360 games never write to the medium they read
+// from). They go when no frame has ended for 150 ms (a load, a stall, a menu's long frame), at once for an urgent
+// line (watchdog, FATAL, fault, exit) or a drain, and at the latest once 30 s or 512 KB are queued.
 static FILE* g_log = 0;
 static std::mutex g_logLock;
 static std::condition_variable g_logWake, g_logIdle;
 static std::deque<std::string> g_logQueue;
 static bool g_logWriter = false, g_logWriting = false;
+static bool g_logUrgent = false;                    // under g_logLock: an urgent line is queued
+static int g_logDrains = 0;                         // under g_logLock: drains waiting (no holding)
+static size_t g_logBytes = 0;                       // under g_logLock: the queue's bytes
+static std::chrono::steady_clock::time_point g_logFirst;   // under g_logLock: when the oldest queued line came
+uint32_t gl_frame_count();                          // shims_gl.cpp
+
+static bool log_hold() {
+#if defined(ISAAC360_XSDK)
+    static const bool hold = !getenv("ISAAC360_LOG_HOLD") || atoi(getenv("ISAAC360_LOG_HOLD")) != 0;
+#else
+    static const bool hold = getenv("ISAAC360_LOG_HOLD") && atoi(getenv("ISAAC360_LOG_HOLD")) != 0;
+#endif
+    return hold;
+}
+
+static bool log_urgent(const std::string& s) {
+    return !s.compare(0, 8, "watchdog") || !s.compare(0, 5, "FATAL") || !s.compare(0, 5, "fault") ||
+           !s.compare(0, 4, "exit") || !s.compare(0, 9, "game exit") || !s.compare(0, 5, "stall");
+}
 
 // the platform's thread placement, once recomp_run has it: the writer starts with the first line, before that
 static void (*volatile g_logPlace)(const char* role) = 0;
@@ -232,9 +255,25 @@ static void log_writer(void*) {
                 g_logIdle.notify_all();
             }
         }
+        if (log_hold()) {                               // during play the lines wait (above)
+            const std::chrono::milliseconds gap(150);
+            uint32_t seen = gl_frame_count();
+            LogClock::time_point since = LogClock::now();
+            while (!g_logDrains && !g_logUrgent && g_logBytes < (512u << 10) &&
+                   LogClock::now() - g_logFirst < std::chrono::seconds(30)) {
+                g_logWake.wait_until(l, since + gap);
+                if (LogClock::now() < since + gap) continue;       // woken by a new line
+                const uint32_t f = gl_frame_count();
+                if (f == seen) break;                              // no frame ended in the gap: a load or a stall
+                seen = f;
+                since = LogClock::now();
+            }
+        }
         {
             std::deque<std::string> lines;
             lines.swap(g_logQueue);
+            g_logUrgent = false;
+            g_logBytes = 0;
             g_logWriting = true;
             l.unlock();
             static bool placed = false;
@@ -287,6 +326,9 @@ void recomp_log(const char* fmt, ...) {
             return;
         }
     }
+    if (g_logQueue.empty()) g_logFirst = std::chrono::steady_clock::now();
+    g_logBytes += text.size();
+    if (log_urgent(text)) g_logUrgent = true;
     g_logQueue.push_back(std::string());
     g_logQueue.back().swap(text);
     g_logWake.notify_one();
@@ -295,9 +337,16 @@ void recomp_log(const char* fmt, ...) {
 void recomp_log_drain() {
     std::unique_lock<std::mutex> l(g_logLock);
     std::chrono::steady_clock::time_point until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    ++g_logDrains;                                   // the writer holds nothing back now
+    g_logWake.notify_one();
+    bool idle = true;
     while (!g_logQueue.empty() || g_logWriting)
-        if (g_logIdle.wait_until(l, until) == std::cv_status::timeout) return;
-    log_sync();                                      // the writer is idle: the lines to the drive before an exit
+        if (g_logIdle.wait_until(l, until) == std::cv_status::timeout) {
+            idle = false;
+            break;
+        }
+    --g_logDrains;
+    if (idle) log_sync();                            // the writer is idle: the lines to the drive before an exit
 }
 
 bool recomp_log_try_drain(int ms) {
@@ -307,10 +356,17 @@ bool recomp_log_try_drain(int ms) {
         if (std::chrono::steady_clock::now() >= until) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
+    ++g_logDrains;
+    g_logWake.notify_one();
+    bool idle = true;
     while (!g_logQueue.empty() || g_logWriting)
-        if (g_logIdle.wait_until(l, until) == std::cv_status::timeout) return false;
-    log_sync();
-    return true;
+        if (g_logIdle.wait_until(l, until) == std::cv_status::timeout) {
+            idle = false;
+            break;
+        }
+    --g_logDrains;
+    if (idle) log_sync();
+    return idle;
 }
 
 static uint32_t stack_scan_end(X86* c, uint32_t sp, uint32_t range);   // below: a stack scan's end
@@ -1409,6 +1465,14 @@ static bool guest_code(uint32_t v) {
     return (v >= kGuestImageBase + 0x1000 && v < kGuestImageBase + 0x718000) || (v >= 0x00D41000 && v < 0x00E16000);
 }
 
+// A return address on a guest stack is a word in game code that is no function's entry: a call returns past its
+// call instruction. An entry there is a pointer the code pushed, mostly the handler an exception frame registers in
+// the prologue of every function that has one: the profile took those for return addresses, and the handler most
+// such frames share stood for ~11% of the console's game-code samples ("at 00af0cf0", boot 67) instead of the
+// functions running.
+static const X86FuncEntry* find_function(uint32_t target);
+static bool return_address(uint32_t v) { return guest_code(v) && !find_function(v); }
+
 // one line a guest thread: the shim it is in and the return addresses on its stack, innermost first. Read while
 // the threads run: a sample, not a consistent snapshot (esp is the value at the thread's last call).
 void recomp_sample_threads(void (*line)(const char*)) {
@@ -1422,7 +1486,7 @@ void recomp_sample_threads(void (*line)(const char*)) {
         for (uint32_t a = sp; scan_fits(a, 4, end) && shown < 12 && n < (int)sizeof(buf) - 12; a += 4) {
             if (guest_page_given(a)) break;
             uint32_t v = RD32(a);
-            if (guest_code(v)) {
+            if (return_address(v)) {
                 n += snprintf(buf + n, sizeof(buf) - n, " %08x", v);
                 ++shown;
             }
@@ -1480,7 +1544,7 @@ int recomp_guest_returns(X86* c, uint32_t* out, int n) {
     for (uint32_t a = sp; scan_fits(a, 4, end) && found < n; a += 4) {
         if (guest_page_given(a)) break;
         uint32_t v = RD32(a);
-        if (guest_code(v)) out[found++] = v;
+        if (return_address(v)) out[found++] = v;
     }
     return found;
 }
@@ -1490,7 +1554,7 @@ static uint32_t innermost_return(X86* c) {
     for (uint32_t a = sp; scan_fits(a, 4, end); a += 4) {
         if (guest_page_given(a)) break;
         uint32_t v = RD32(a);
-        if (guest_code(v)) return v;
+        if (return_address(v)) return v;
     }
     return 0;
 }

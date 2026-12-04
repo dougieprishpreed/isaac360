@@ -843,6 +843,51 @@ void load_frames_present() {
 }
 }  // namespace
 
+// ---- the Guide kept alive
+// XAM draws the Guide through the title's presents, and leaving for Xbox Home waits for one (forever360 found a title
+// that stops presenting freezes the console there). While the Guide is open and no frame has ended for 300 ms (a long
+// load, the start-up's image reading), the watchdog asks the main thread's chores (guest_lock.h kChorePresent: between
+// its lock operations, clock reads, allocations, reads and images) to show the last picture again, every 100 ms at
+// most, not while a target's depth is in eDRAM (gl_vk_replay_waits). ISAAC360_KEEPALIVE_TEST=1 on the PC: as if the
+// Guide were always open.
+namespace {
+std::atomic<bool> g_keepAliveOn(false);
+Clock::time_point g_keepAliveLast;
+uint32_t g_keepAliveShown = 0, g_keepAliveHeld = 0, g_keepAliveChances = 0, g_keepAliveDeclined = 0;
+}
+
+void gl_keep_alive_ask(bool on) {
+    if (on == g_keepAliveOn.load(std::memory_order_relaxed)) return;
+    g_keepAliveOn.store(on, std::memory_order_relaxed);
+    if (on) {
+        g_mainChores.fetch_or(kChorePresent, std::memory_order_relaxed);
+    } else {
+        g_mainChores.fetch_and(~(uint32_t)kChorePresent, std::memory_order_relaxed);
+        // the counts are the main thread's: read here only for the line, after its chores stopped asking
+        recomp_log("keep-alive: the last picture shown again %u times while frames stopped with the Guide open (%u "
+                   "chances, %u held while a target's depth was in use, %u declined by gl_vk), frame %u",
+                   g_keepAliveShown, g_keepAliveChances, g_keepAliveHeld, g_keepAliveDeclined, g_frames);
+        g_keepAliveShown = g_keepAliveHeld = g_keepAliveChances = g_keepAliveDeclined = 0;
+    }
+}
+
+void gl_keep_alive_chore() {
+    if (!g_keepAliveOn.load(std::memory_order_relaxed) || !gl_vk_enabled()) return;
+    ++g_keepAliveChances;
+    const Clock::time_point now = Clock::now();
+    if (now - g_keepAliveLast < std::chrono::milliseconds(100)) return;
+    if (gl_vk_replay_waits()) {
+        ++g_keepAliveHeld;
+        return;
+    }
+    g_keepAliveLast = now;
+    guest_lock_main_park();                         // a present may wait for the display: others may take locks
+    const bool ok = gl_vk_present_again();
+    guest_lock_main_unpark();
+    if (ok) ++g_keepAliveShown;
+    else ++g_keepAliveDeclined;
+}
+
 // A video's decoded frames: theoraplayer's video manager has each new clip keep 16 frames ahead (game_addrs.h
 // kVideoPrecacheOff, set at start-up), each a 1024-wide RGBA frame in the game's heap: 34 MB for a 960x540 video.
 // Console boot 46 had ~20 MB free at the ending after a run through every floor: the ending video's two 4 MB render

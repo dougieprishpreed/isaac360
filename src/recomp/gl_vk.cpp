@@ -5043,6 +5043,15 @@ void gl_vk_present() {
     present_frame(false);
 }
 
+// the last picture shown again in the middle of one of the game's frames (shims_gl.cpp's keep-alive while the Guide is
+// open): the frame's commands so far are submitted, the default framebuffer presented as it is
+bool gl_vk_present_again() {
+    if (!g_ready || g_replaying || !g_defColor.image) return false;     // no swapchain (a hidden PC run): submitted only
+    MainStep step("gl_vk: the last picture shown again (the Guide is open)");
+    present_frame(true);
+    return true;
+}
+
 // ---- frames drawn again ------------------------------------------------------------------------------------
 void gl_vk_record_frames(bool on) {
     if (on == g_recOn) return;

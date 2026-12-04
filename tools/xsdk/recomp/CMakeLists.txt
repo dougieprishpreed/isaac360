@@ -63,11 +63,14 @@ if(ISAAC_GIT_COMMIT)
     target_compile_definitions(isaac360 PRIVATE ISAAC_GIT_COMMIT="${ISAAC_GIT_COMMIT}")
 endif()
 
-# The hot code first: xsdk's linker script, with the sections of tools/recomp/hot_funcs.txt's functions (made by
-# tools/perf/hot_order.py from PC runs' call counts) placed in its order ahead of the rest of .text. A frame's code then
-# lies in a few megabytes instead of across ~100 MB, so the core's address translations and the L2 keep more of it,
-# and its calls among themselves and into the runtime that follows stay direct branches (ld sends a call more than
-# 32 MB away through a stub of its own: lis, addi, mtctr, bctr).
+# The hot code in the middle: xsdk's linker script, with the sections of tools/recomp/hot_funcs.txt's functions (made
+# by tools/perf/hot_order.py from PC runs' call counts) placed together in its order, then the libraries they call,
+# then the runtime and everything else; ahead of them the cold code of the list's "cold fNNN" files, so the hot code
+# and the runtime lie near the middle of .text. A frame's code then lies in a few megabytes instead of across all of
+# it, so the core's address translations and the L2 keep more of it, and calls stay direct branches from the hot code
+# and from most of the cold code at either end (ld sends a call more than 32 MB away through a stub of its own: lis,
+# addi, mtctr, bctr). translate.py names each hot function's section .text.hot.F_x_f (X86_HOT), which the cold files'
+# rules (.text.F_*) leave for the list's; an older translation's plain .text.F_x_f names are taken as well.
 set(HOT_FUNCS "${ROOT}/tools/recomp/hot_funcs.txt")
 set(XSDK_LD "${XSDK_ROOT}/src/xsdk.ld")
 set(TEXT_RULE "*(.text .text.*)")
@@ -78,19 +81,27 @@ if(TEXT_AT EQUAL -1 OR NOT TEXT_AT EQUAL TEXT_LAST)
     message(FATAL_ERROR "${XSDK_LD}: not one ${TEXT_RULE} for the hot code to go before")
 endif()
 set(HOT_RULES "")
+set(COLD_RULES "")
 set(HOT_COUNT 0)
+set(COLD_COUNT 0)
 if(EXISTS "${HOT_FUNCS}")
     file(STRINGS "${HOT_FUNCS}" HOT_LINES REGEX "^[0-9a-f]+ ")
     foreach(HOT_LINE ${HOT_LINES})
         string(REGEX MATCH "^[0-9a-f]+" HOT_ADDR "${HOT_LINE}")
-        string(APPEND HOT_RULES "\t\t*(.text.F_${HOT_ADDR}_f .text.F_${HOT_ADDR})\n")
+        string(APPEND HOT_RULES "\t\t*(.text.hot.F_${HOT_ADDR}_f .text.hot.F_${HOT_ADDR} .text.F_${HOT_ADDR}_f .text.F_${HOT_ADDR})\n")
         math(EXPR HOT_COUNT "${HOT_COUNT} + 1")
+    endforeach()
+    file(STRINGS "${HOT_FUNCS}" COLD_LINES REGEX "^cold f[0-9]+\\.c\\.obj$")
+    foreach(COLD_LINE ${COLD_LINES})
+        string(REGEX REPLACE "^cold " "" COLD_FILE "${COLD_LINE}")
+        string(APPEND COLD_RULES "\t\t*libguest_out.a:${COLD_FILE}(.text .text.F_* .text.S_*)\n")
+        math(EXPR COLD_COUNT "${COLD_COUNT} + 1")
     endforeach()
 endif()
 # then the libraries it calls (floor, which -mcpu=cell has no instruction for, memcpy, new and delete, the SDK's
 # locks and clocks), which the plain order put past the far end of the translated code
 set(LIB_RULES "\t\t*libm.a:*(.text .text.*)\n\t\t*libc.a:*(.text .text.*)\n\t\t*libgcc.a:*(.text .text.*)\n\t\t*libstdc++.a:*(.text .text.*)\n\t\t*libxsdk.a:*(.text .text.*)\n")
-string(REPLACE "${TEXT_RULE}" "/* the hot code: tools/recomp/hot_funcs.txt */\n${HOT_RULES}${LIB_RULES}\t\t${TEXT_RULE}" LD_TEXT "${LD_TEXT}")
+string(REPLACE "${TEXT_RULE}" "/* cold code ahead of the hot code: tools/recomp/hot_funcs.txt's cold files */\n${COLD_RULES}\t\t/* the hot code: tools/recomp/hot_funcs.txt */\n${HOT_RULES}\t\t*(.text.hot.*)\n${LIB_RULES}\t\t${TEXT_RULE}" LD_TEXT "${LD_TEXT}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/isaac360.ld" "${LD_TEXT}")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${HOT_FUNCS}" "${XSDK_LD}")
 string(FIND "${CMAKE_EXE_LINKER_FLAGS}" "-T ${XSDK_LD}" LD_FLAG_AT)
@@ -98,7 +109,7 @@ if(LD_FLAG_AT EQUAL -1)
     message(FATAL_ERROR "the link flags name no -T ${XSDK_LD} to replace: ${CMAKE_EXE_LINKER_FLAGS}")
 endif()
 string(REPLACE "-T ${XSDK_LD}" "-T ${CMAKE_CURRENT_BINARY_DIR}/isaac360.ld" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
-message(STATUS "isaac360: ${HOT_COUNT} hot functions linked first (${CMAKE_CURRENT_BINARY_DIR}/isaac360.ld)")
+message(STATUS "isaac360: ${COLD_COUNT} files' cold code, then ${HOT_COUNT} hot functions (${CMAKE_CURRENT_BINARY_DIR}/isaac360.ld)")
 set_property(TARGET isaac360 APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/isaac360.ld")
 
 target_link_libraries(isaac360 PRIVATE guest_out guest_out_lua guest_out_msvcp isaac360_theora "${VULKAN4XENON}/build/libvulkan4xenon.a")
