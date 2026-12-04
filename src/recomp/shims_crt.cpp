@@ -729,7 +729,7 @@ void s_modf(X86* c) {
     WRD(ARG(c, 2), ip);
     RET_ST0(c, f);
 }
-void s_roundf(X86* c) { RET_ST0(c, (double)roundf(ARGF(c, 0))); }
+void s_roundf(X86* c) { RET_ST0(c, (double)x86_roundf(ARGF(c, 0))); }     // x86.h: no library call
 void s_copysignf(X86* c) { RET_ST0(c, (double)copysignf(ARGF(c, 0), ARGF(c, 1))); }
 void s_fdclass(X86* c) {
     float f = ARGF(c, 0);

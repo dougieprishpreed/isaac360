@@ -16,7 +16,10 @@ everything), and the game's runtime DLLs rebased (tools/recomp/rebase.py). Layou
 
     py -3 tools/stage_console.py [--xex build/console/recomp/default.xex] [--out build/console/isaac360]
                                  [--ending-test] [--effects-test] [--room-test] [--targeted-test] [--stress-test]
-                                 [--release-args]
+                                 [--release-args] [--no-game] [--mod FOLDER ...]
+
+--mod copies a mod's folder to game/mods with '+' in its names as '^' (the console's drives refuse '+'; the runtime
+gives the game '+' back); staging stops if game/mods holds a name with '+'.
 
 --ending-test adds tools/ending_test.lua (the player takes no damage) and --effects-test tools/effects_test.lua (each
 new run starts with a tour of the screen effects), --room-test tools/room_test.lua (a new run on Hard visits the
@@ -74,6 +77,35 @@ def copy_if_changed(src, dst):
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     shutil.copy2(src, dst)
     return True
+
+
+def console_name(name):
+    """A name as the console's drive holds it: '^' for '+', which the console's drives refuse (the runtime gives the
+    game '+' back, src/recomp/runtime.cpp saved_name). Mods have such names: EID requires descriptions/ab+/."""
+    return name.replace('+', '^')
+
+
+def copy_mod(src, mods):
+    """The mod folder src into the mods folder mods (game/mods), each name a console name: (files, copied, bytes)."""
+    dst = os.path.join(mods, console_name(os.path.basename(os.path.normpath(src))))
+    files = copied = total = 0
+    for folder, _, names in os.walk(src):
+        rel = os.path.relpath(folder, src)
+        for n in names:
+            path = os.path.join(folder, n)
+            out = os.path.join(dst, console_name(rel) if rel != '.' else '', console_name(n))
+            files += 1
+            total += os.path.getsize(path)
+            copied += copy_if_changed(path, out)
+    return files, copied, total
+
+
+def plus_names(mods):
+    """Names under mods (game/mods) with a '+', which the console can't open: mods put there by hand."""
+    found = []
+    for folder, dirs, names in os.walk(mods):
+        found += [os.path.relpath(os.path.join(folder, n), mods) for n in dirs + names if '+' in n]
+    return found
 
 
 def stage_game(out):
@@ -174,6 +206,9 @@ def main():
     ap.add_argument('--no-game', action='store_true',
                     help="game/ left as it is (a player's copy made by 360convert): default.xex, the DLLs, the test "
                          'scripts and isaac360_args.txt alone')
+    ap.add_argument('--mod', action='append', default=[], metavar='FOLDER',
+                    help="a mod's folder (the one with metadata.xml) to copy to game/mods, '+' in its names as '^' "
+                         '(may be given more than once; mods already there stay)')
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     if args.no_game:
@@ -182,6 +217,12 @@ def main():
         count, copied, total = stage_game(args.out)
         print('game/: %d files, %.1f MB (%d copied)' % (count, total / 1048576.0, copied))
         stage_image_pack(args.out)
+    for mod in args.mod:
+        if not os.path.isfile(os.path.join(mod, 'metadata.xml')):
+            raise SystemExit('%s has no metadata.xml: give the mod\'s own folder' % mod)
+        files, copied, total = copy_mod(mod, os.path.join(args.out, 'game', 'mods'))
+        print('game/mods/%s: %d files, %.1f MB (%d copied)' % (console_name(os.path.basename(os.path.normpath(mod))),
+                                                              files, total / 1048576.0, copied))
     for dll in ('lua5.3.3r.dll', 'msvcp140.dll'):
         src = os.path.join(DLLS, dll)
         if not os.path.isfile(src):
@@ -217,6 +258,10 @@ def main():
         set_arg_line(args_file, 'ISAAC360_PROFILE=room', True)
     with open(os.path.join(args.out, 'README.txt'), 'w', newline='\r\n') as f:
         f.write(README)
+    plus = plus_names(os.path.join(args.out, 'game', 'mods'))
+    if plus:
+        raise SystemExit('staged, but %d names in game/mods have a \'+\', which the console can\'t open (stage the mod '
+                         'with --mod, or rename \'+\' to \'^\'):\n  %s' % (len(plus), '\n  '.join(plus[:20])))
     long = fatx_long_names(args.out)
     if long:
         raise SystemExit('staged, but %d names are over %d characters, which the console\'s hard drive (FATX) can\'t '
@@ -234,6 +279,8 @@ Files
   game\\              your copy of the game's files (do not share them); the archives that
                      hold sound effects are converted for the console's memory, and
                      images.i360pak holds the game's images ready to use (faster loads)
+  game\\mods\\        mods, copied by 360convert from your Steam game folder ('^' stands
+                     for '+' in their names); turn them on and off in the game's Mods menu
   dlls\\              the game's runtime libraries, prepared for the console
   save\\              saves and the game's settings are written here
   isaac360.log       written each session (start-up, loads, slow frames): send it with a

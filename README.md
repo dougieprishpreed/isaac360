@@ -87,6 +87,15 @@ Never share the `isaac360` folder or `default.xex`: they are made from your copy
 
 To try the same build on a PC first, `cmd /c tools\recomp\build_win.cmd` makes `build\recomp\isaac360_recomp.exe`.
 
+## Mods
+
+The game loads mods from `isaac360\game\mods`. Subscribe to a mod on the Steam Workshop and start the game on your PC once so Steam downloads it, then run 360convert again: it copies the mods in your Steam game folder's `mods` folder to `isaac360\game\mods`. You can also put a mod's folder (the one with `metadata.xml` in it) in `isaac360\game\mods` yourself and run 360convert again. The console's drive can't hold a `+` in a name, so 360convert writes `^` in its place; the game still sees `+`. Turn mods on and off in the game's Mods menu.
+
+- Mods that need REPENTOGON can't run: REPENTOGON changes the PC program itself.
+- Mods can't use shaders of their own: the console has no shader compiler.
+- Each mod costs memory and time on the console, and a big one may slow the game down or run out of memory. External Item Descriptions takes about 14 MB.
+- As on the PC, achievements stay off while mods are on until you have beaten Mom without mods.
+
 ## How it works
 
 The tools in `tools/recomp` find every function in the game's program and its two libraries and write each one as C. That code is compiled for the console with the xsdk toolchain. The port answers what the game asks of Windows: files, threads, timers, OpenGL, OpenAL, XInput and Steam. The game's OpenGL drawing runs on the console's GPU through vulkan4xenon, and its shaders are converted ahead of time. Because the game's own code runs, gameplay is as on the PC.

@@ -1373,22 +1373,27 @@ extern "C" int hle_ftoui(X86* c) {
 
 // F_6a8120 (a sprite's depth key: xmm0's first float; eax; ret): x * 100 + 10030 + 0.5 in floats, floored as a double
 // and stored as a float (exact: a float's floor is a float), at least 10000 (maxss), then F_aefca0. xmm0 ends as that
-// float with its upper lanes zero (it came back from memory with movss).
-extern "C" int hle_depth_key(X86* c) {
-    if (!g_mathHooks || g_mathInCheck || !cpu_level_ok()) return 0;
-    float x = c->x[0].f[X32(0)];
-    x = x * RDF(0xBAA9D0);
-    x = x + RDF(0xBAAC38);
-    x = x + RDF(0xBAA2D0);
-    const float floored = (float)floor((double)x);
-    const float least = RDF(0xBAAC34);
-    const float key = floored > least ? floored : least;   // maxss: the second operand unless the first is greater
-    MathOut out = MathOut();
-    X86Xmm v;
+// float with its upper lanes zero (it came back from memory with movss). The image's four constants are read once
+// (each guest read is a byte-reversed load through memory on the console) and the floor is x86.h's, in float
+// registers (libm's is a software call there), bit for bit the same.
+static uint32_t depth_key_value(float x, X86Xmm& v, MathOut& out) {
+    static const float k100 = RDF(0xBAA9D0), k10030 = RDF(0xBAAC38), kHalf = RDF(0xBAA2D0), kLeast = RDF(0xBAAC34);
+    x = x * k100;
+    x = x + k10030;
+    x = x + kHalf;
+    const float floored = (float)x86_floor((double)x);
+    const float key = floored > kLeast ? floored : kLeast;  // maxss: the second operand unless the first is greater
     memset(&v, 0, sizeof(v));
     v.f[X32(0)] = key;
     for (int i = 0; i < 4; ++i) out.xmm0[i] = v.u[i];
-    out.eax = ftoui(key, out);
+    return ftoui(key, out);
+}
+
+extern "C" int hle_depth_key(X86* c) {
+    if (!g_mathHooks || g_mathInCheck || !cpu_level_ok()) return 0;
+    MathOut out = MathOut();
+    X86Xmm v;
+    out.eax = depth_key_value(c->x[0].f[X32(0)], v, out);
     if (g_mathCheck) {
         math_check(c, "depth key", 0x6a8120, out);
         return 1;
@@ -1422,3 +1427,489 @@ static int trig_wrap(X86* c, bool isSin, uint32_t fn) {
 }
 extern "C" int hle_sin_wrap(X86* c) { return trig_wrap(c, true, 0x41d520); }
 extern "C" int hle_cos_wrap(X86* c) { return trig_wrap(c, false, 0x41d540); }
+
+// ---- the render order: an entity's depth, and its insertion
+// F_418500 adds an entity to the room's lists, among them the render list (+0x54, its count +0x5C), kept in depth
+// order: it walks the list to the first entity whose depth is at least the new one's (unsigned), calling the depth
+// (virtual slot 13, +0x34: F_6b1000 in every entity class's table found) of both the list's entity and the new one at
+// each step. A mass death (Mama Mega!, the Death card) adds hundreds of gibs, blood and effects in a frame: a PC blast
+// frame made ~90,000 such calls, and console boot 68's blast frames ran 199-227 ms, 120-131 of them in the game's own
+// count of entity spawns; tears in crowded rooms go the same way. Here F_6b1000 is the same integer and float
+// operations (its float path F_6a8120's, as hle_depth_key), with the registers its code leaves; F_418500 the same list
+// operations, the walk computing the depth in place for an entity whose slot 13 is F_6b1000 (any other through the
+// game's code), and the calls it makes (the other list's add, the two counters' virtual methods, the overflow logs,
+// F_41b570) through the game's code. ISAAC360_RENDER_LIST_HOOKS=0 runs the game's code; ISAAC360_RENDER_LIST_CHECK=1
+// runs both: F_6b1000's eax, ecx, edx and xmm0 compared; F_418500's insertion index and the list's new size compared.
+namespace {
+const bool g_listHooks = !getenv("ISAAC360_RENDER_LIST_HOOKS") || atoi(getenv("ISAAC360_RENDER_LIST_HOOKS")) != 0;
+const bool g_listCheck = getenv("ISAAC360_RENDER_LIST_CHECK") && atoi(getenv("ISAAC360_RENDER_LIST_CHECK")) != 0;
+bool g_listInCheck = false;
+uint64_t g_depthChecked = 0, g_depthDiffer = 0, g_addChecked = 0, g_addDiffer = 0;
+const uint32_t kEntityDepth = 0x6b1000, kListAdd = 0x418500;
+
+struct DepthOut {
+    uint32_t eax, ecx, edx;
+    bool edxSet, xmmSet;
+    X86Xmm xmm0;
+};
+
+// F_6b1000's four ways (by the entity's +0x35C: 0, 1, else by the room's type)
+void entity_depth(uint32_t e, DepthOut& o) {
+    const uint32_t kind = RD32(e + 0x35C), idx = RD32(e + 0x20) & 0x3FFu, base = RD32(e + 0x354);
+    if (kind == 0) {
+        const uint32_t sum = base + 0x64u + idx;
+        o.ecx = (int32_t)sum < 0x1387 ? sum : 0x1387u;                  // cmovl
+        o.eax = (int32_t)o.ecx > 0 ? o.ecx : 0u;                        // test ecx,ecx; cmovg
+        o.edx = idx;
+        o.edxSet = true;
+        return;
+    }
+    if (kind == 1) {
+        const uint32_t sum = base + 0x13ECu + idx;
+        o.ecx = (int32_t)sum < 0x270F ? sum : 0x270Fu;
+        o.eax = (int32_t)o.ecx > 0x1388 ? o.ecx : 0x1388u;
+        return;
+    }
+    if (RD32(RD32(RD32(0xC71678u) + 0x18300u) + 8) == 0x10) {
+        o.ecx = idx + (base + 0x272Eu);
+        o.eax = (int32_t)o.ecx > 0x2710 ? o.ecx : 0x2710u;
+        return;
+    }
+    MathOut mo = MathOut();
+    const uint32_t key = depth_key_value(RDF(e + 0x358) + RDF(e + 0x340), o.xmm0, mo);
+    o.xmmSet = true;
+    o.ecx = base + key;
+    o.eax = (int32_t)o.ecx > 0x2710 ? o.ecx : 0x2710u;
+}
+
+void depth_apply(X86* c, const DepthOut& o) {
+    c->r[0] = o.eax;
+    c->r[1] = o.ecx;
+    if (o.edxSet) c->r[2] = o.edx;
+    if (o.xmmSet) c->x[0] = o.xmm0;
+}
+
+// an entity's depth from the game's slot 13, in place when it is F_6b1000; the registers as that call leaves them
+uint32_t depth_of(X86* c, uint32_t e, DepthOut* last) {
+    const uint32_t fn = RD32(RD32(e) + 0x34);
+    if (fn == kEntityDepth && !g_listInCheck) {
+        DepthOut o = DepthOut();
+        entity_depth(e, o);
+        depth_apply(c, o);
+        if (last && o.xmmSet) *last = o;
+        return o.eax;
+    }
+    c->r[1] = e;
+    return guest_call(c, fn, 0, 0, true);
+}
+
+// the walk of F_418500: the first index whose entity's depth is at least the new one's (unsigned), or the count
+uint32_t list_walk(X86* c, uint32_t list, uint32_t e) {
+    uint32_t i = 0;
+    while (i < RD32(list + 0x5C)) {
+        const uint32_t there = depth_of(c, RD32(RD32(list + 0x54) + 4 * i), 0);
+        if (depth_of(c, e, 0) <= there) break;
+        ++i;
+    }
+    return i;
+}
+
+// F_a112c0(16, text): the game's log line of an overfull list (it goes on and writes past the end, as here)
+void list_overfull(X86* c, uint32_t text) {
+    const uint32_t args[2] = {0x10, text};
+    guest_call(c, 0xa112c0, 2, args, false);
+}
+
+// a plain append to one of the lists (data at +at, its capacity at +at+4, count at +at+8)
+void list_append(X86* c, uint32_t list, uint32_t at, uint32_t e) {
+    if (RD32(list + at + 8) + 1 > RD32(list + at + 4)) list_overfull(c, 0xB1B740);
+    const uint32_t n = RD32(list + at + 8);
+    WR32(RD32(list + at) + 4 * n, e);
+    WR32(list + at + 8, n + 1);
+}
+}  // namespace
+
+// F_6b1000 (this ecx: an entity; eax; ret)
+extern "C" int hle_entity_depth(X86* c) {
+    if (!g_listHooks || g_listInCheck || !cpu_level_ok()) return 0;
+    DepthOut o = DepthOut();
+    entity_depth(c->r[1], o);
+    if (g_listCheck) {
+        const uint32_t esp = c->r[4], edx = c->r[2];
+        const X86Xmm x0 = c->x[0];
+        c->r[4] = esp - 64;
+        g_listInCheck = true;
+        guest_call(c, kEntityDepth, 0, 0, true);
+        g_listInCheck = false;
+        ++g_depthChecked;
+        const uint32_t wantEdx = o.edxSet ? o.edx : edx;
+        const X86Xmm& wantX = o.xmmSet ? o.xmm0 : x0;
+        if ((c->r[0] != o.eax || c->r[1] != o.ecx || c->r[2] != wantEdx || memcmp(&c->x[0], &wantX, sizeof(X86Xmm))) &&
+            ++g_depthDiffer <= 20)
+            recomp_log("render list check: depth of %08x: the game's eax %08x ecx %08x edx %08x, the host's %08x %08x %08x",
+                       c->r[1], c->r[0], c->r[1], c->r[2], o.eax, o.ecx, wantEdx);
+        if ((g_depthChecked & (g_depthChecked - 1)) == 0 && g_depthChecked >= 1024)
+            recomp_log("render list check: %llu depths compared, %llu differ", (unsigned long long)g_depthChecked,
+                       (unsigned long long)g_depthDiffer);
+        c->r[4] = esp + 4;
+        return 1;
+    }
+    depth_apply(c, o);
+    c->r[4] += 4;
+    return 1;
+}
+
+// F_418500 (this ecx: the room's entity lists; the entity; ret 4)
+extern "C" int hle_entity_list_add(X86* c) {
+    if (!g_listHooks || g_listInCheck || !cpu_level_ok()) return 0;
+    const uint32_t list = c->r[1], esp = c->r[4], e = RD32(esp + 4);
+    if (g_listCheck) {
+        // the walk as the host makes it, then the game's whole function, then where the entity went
+        const bool walks = RD8(e + 0x170) == 0;
+        const uint32_t before = RD32(list + 0x5C);
+        const uint32_t want = walks ? list_walk(c, list, e) : 0;
+        c->r[1] = list;
+        g_listInCheck = true;
+        guest_call(c, kListAdd, 1, &e, true);
+        g_listInCheck = false;
+        if (walks) {
+            ++g_addChecked;
+            const uint32_t n = RD32(list + 0x5C), data = RD32(list + 0x54);
+            uint32_t at = n;
+            for (uint32_t i = 0; i < n && at == n; ++i)
+                if (RD32(data + 4 * i) == e) at = i;
+            if ((at != want || n != before + 1) && ++g_addDiffer <= 20)
+                recomp_log("render list check: entity %08x went in at %u of %u, the host's walk said %u of %u", e, at, n,
+                           want, before + 1);
+            if ((g_addChecked & (g_addChecked - 1)) == 0 && g_addChecked >= 256)
+                recomp_log("render list check: %llu insertions compared, %llu differ", (unsigned long long)g_addChecked,
+                           (unsigned long long)g_addDiffer);
+        }
+        c->r[4] = esp + 8;
+        return 1;
+    }
+    if (RD8(e + 0x170)) {
+        c->r[1] = list + 0x40;                          // the entity's other list (F_417670), then the end
+        guest_call(c, 0x417670, 1, &e, true);
+    } else {
+        const uint32_t type = RD32(e + 0x28);
+        if (type == 1 || type == 3 || (type == 8 && RD32(e + 0x30) == 0)) {
+            list_append(c, list, 0x34, e);
+        } else {
+            c->r[1] = list + 0x20;
+            guest_call(c, 0x417630, 1, &e, true);
+        }
+        c->r[1] = e;                                    // two counters' virtual methods
+        if (guest_call(c, RD32(RD32(e) + 0x48), 0, 0, true) & 0xff) {
+            if (RD32(e + 0x28) != 0x362) {
+                WR32(list + 0xA8, RD32(list + 0xA8) + 1);
+                c->r[1] = e;
+                if (guest_call(c, RD32(RD32(e) + 0x4C), 0, 0, true) & 0xff) WR32(list + 0xB0, RD32(list + 0xB0) + 1);
+            }
+        }
+        WR8(e + 0x170, 1);
+        // the render list, in depth order: the walk, then the tail moved up one
+        DepthOut last = DepthOut();
+        uint32_t i = 0;
+        while (i < RD32(list + 0x5C)) {
+            const uint32_t there = depth_of(c, RD32(RD32(list + 0x54) + 4 * i), &last);
+            if (depth_of(c, e, &last) <= there) break;
+            ++i;
+        }
+        WR32(esp + 4, i);                               // the game keeps the index in its argument's slot
+        uint32_t n = RD32(list + 0x5C);
+        if (n + 1 > RD32(list + 0x58)) {
+            list_overfull(c, 0xB1B784);
+            n = RD32(list + 0x5C);
+        }
+        if (n < i) {
+            list_overfull(c, 0xB1B7A8);
+            n = RD32(list + 0x5C);
+        }
+        for (; n > i; --n) {
+            const uint32_t data = RD32(list + 0x54);
+            WR32(data + 4 * n, RD32(data + 4 * (n - 1)));
+        }
+        WR32(RD32(list + 0x54) + 4 * i, e);
+        WR32(list + 0x5C, RD32(list + 0x5C) + 1);
+        if (RD32(e + 0x28) == 3 && RD32(e + 0x2C) == 0xCE) list_append(c, list, 0x94, e);
+        if (last.xmmSet) c->x[0] = last.xmm0;          // xmm0 as the last depth the game's walk computed left it
+    }
+    if (!(RD32(e + 0x168) & 8)) list_append(c, list, 0x44, e);
+    const uint32_t args[3] = {RD32(e + 0x28), RD32(e + 0x2C), RD32(e + 0x30)};
+    c->r[1] = list;
+    guest_call(c, 0x41b570, 3, args, true);
+    c->r[4] = esp + 8;
+    return 1;
+}
+
+// ---- the sprite batch's vertices (F_a671b0)
+// Each sprite drawn (~1,950 a frame in Trisagion, ~700 in a crowded Downpour room) goes through F_a671b0 with its
+// layer quads (0x70 bytes: four corners, four colours of five floats) and their texture coordinates (36 bytes: four
+// pairs and a "in texels" flag): it copies both into two vectors it allocates, drops quads off the screen (F_a10ab0,
+// when the display's flag 2 is set) or nearly transparent (alpha sum under 0.001), turns texels into the texture's
+// [0, 1] and scales them, snaps axis-aligned quads to the display's pixels (flag 0x10), premultiplies the colours'
+// alpha (flag 4), then asks the batch for room and writes each corner by the vertex format (position with the origin
+// and the running depth, which steps down 0.01 a quad; colour; texture coordinates), and frees the vectors. Console
+// boot 68: 12.5% of Trisagion's samples in its own code, ~6 us a call. Here the same operations in the same order on
+// host copies, the batch's allocator, the display's size getters and the logs through the game's code.
+// ISAAC360_BATCH_HOOKS=0 runs the game's code; ISAAC360_BATCH_CHECK=1 runs both: the written vertex bytes, the depth,
+// the arguments' slots and the result compared.
+namespace {
+const bool g_batchHooks = !getenv("ISAAC360_BATCH_HOOKS") || atoi(getenv("ISAAC360_BATCH_HOOKS")) != 0;
+const bool g_batchCheck = getenv("ISAAC360_BATCH_CHECK") && atoi(getenv("ISAAC360_BATCH_CHECK")) != 0;
+bool g_batchInCheck = false;
+uint64_t g_batchChecked = 0, g_batchDiffer = 0;
+const uint32_t kBatch = 0xa671b0, kDisplay = 0xC798E0, kTarget = 0xC79948, kFlags = 0xC798E4, kDepth = 0xC798FC;
+
+inline float fbits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+inline uint32_t bitsf(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+inline float u2f(uint32_t v) { return (float)(double)v; }     // MSVC's cvtdq2pd, the 2^32 fix-up, cvtpd2ps
+inline float ss_min(float a, float b) { return a < b ? a : b; }   // minss a, b
+inline float ss_max(float a, float b) { return a > b ? a : b; }   // maxss a, b
+
+// the display's width and height as F_a10ab0 and the batch read them: the target's, or the display's own
+void display_size(float& w, float& h) {
+    const uint32_t target = RD32(kTarget), flags = RD32(kFlags);
+    const bool own = target && !(flags & 0x20);
+    w = own ? u2f(RD32(target + 0x10)) : RDF(0xC7997C);
+    h = own ? u2f(RD32(target + 0x14)) : RDF(0xC79980);
+}
+
+// F_a10ab0: a quad's box against the display (its corners as words)
+bool quad_on_screen(const uint32_t* q, float w, float h) {
+    const float zero = RDF(0xBA9FE4);
+    float mx = ss_max(fbits(q[0]), zero), mn = ss_min(fbits(q[0]), w);
+    for (int k = 1; k < 4; ++k) {
+        mx = ss_max(fbits(q[2 * k]), mx);
+        mn = ss_min(fbits(q[2 * k]), mn);
+    }
+    float ymn = ss_min(fbits(q[1]), h), ymx = ss_max(fbits(q[1]), 0.0f);
+    for (int k = 1; k < 4; ++k) {
+        ymn = ss_min(fbits(q[2 * k + 1]), ymn);
+        ymx = ss_max(fbits(q[2 * k + 1]), ymx);
+    }
+    return !(mn >= w) && !(0.0f >= mx) && !(ymn >= h) && !(0.0f >= ymx);   // comiss, jae
+}
+
+uint32_t attr_size(uint32_t type) {
+    static const uint32_t sizes[8] = {4, 8, 12, 16, 12, 16, 8, 4};
+    return type - 1 < 8 ? sizes[type - 1] : 0;
+}
+
+struct BatchQuad {
+    uint32_t q[28];         // the quad's copy (0x70 bytes)
+    uint32_t uv[9];         // its texture coordinates' copy (36 bytes)
+};
+
+// the vertices: written to the batch's buffer, or (check) into an image with a mask of the bytes written
+struct BatchWrite {
+    uint32_t buffer;        // guest buffer (0 for the image)
+    std::vector<uint8_t>* image;
+    std::vector<uint8_t>* mask;
+    void word(uint32_t at, uint32_t v) {
+        if (buffer) {
+            WR32(buffer + at, v);
+            return;
+        }
+        for (int i = 0; i < 4; ++i) {
+            (*image)[at + i] = (uint8_t)(v >> (8 * i));             // little-endian, as the guest's memory
+            (*mask)[at + i] = 1;
+        }
+    }
+};
+
+struct BatchResult {
+    uint32_t n, stride;
+    float depth;            // the running depth after the last quad
+    std::vector<uint8_t> image, mask;
+};
+
+// F_a671b0's work; check: into result's image, nothing written to the game's memory
+uint32_t sprite_batch(X86* c, uint32_t self, uint32_t uvs, uint32_t quads, uint32_t count, bool check,
+                      BatchResult* result) {
+    const uint32_t flags = RD32(kFlags);
+    float scale = 0.0f;
+    if (flags & 0x10) {                                 // the display's size over the target's, the smaller
+        uint32_t target = RD32(kTarget), wpx;
+        if (target) {
+            wpx = RD32(target + 0x10);
+        } else {
+            c->r[1] = kDisplay;
+            wpx = guest_call(c, RD32(RD32(kDisplay) + 0x30), 0, 0, true);
+            target = RD32(kTarget);
+        }
+        const float tw = target && !(RD32(kFlags) & 0x20) ? u2f(RD32(target + 0x10)) : RDF(0xC7997C);
+        const float sx = u2f(wpx) / tw;
+        uint32_t hpx;
+        if (target) {
+            hpx = RD32(target + 0x14);
+        } else {
+            c->r[1] = kDisplay;
+            hpx = guest_call(c, RD32(RD32(kDisplay) + 0x34), 0, 0, true);
+            target = RD32(kTarget);
+        }
+        const float th = target && !(RD32(kFlags) & 0x20) ? u2f(RD32(target + 0x14)) : RDF(0xC79980);
+        scale = ss_min(sx, u2f(hpx) / th);
+    }
+    float sw, sh;
+    if (flags & 2) display_size(sw, sh);
+    const float alphaLeast = RDF(0xBAA020);
+    static std::vector<BatchQuad> kept;                 // the main thread's (the game draws there alone)
+    kept.clear();
+    for (uint32_t k = 0; k < count; ++k) {
+        BatchQuad b;
+        const uint32_t qa = quads + 0x70 * k, ua = uvs + 0x24 * k;
+        for (int i = 0; i < 28; ++i) b.q[i] = RD32(qa + 4 * i);
+        if ((flags & 2) && !quad_on_screen(b.q, sw, sh)) continue;
+        const float alphas = ((fbits(b.q[0x40 / 4]) + fbits(b.q[0x2C / 4])) + fbits(b.q[0x54 / 4])) + fbits(b.q[0x68 / 4]);
+        if (alphaLeast > alphas) continue;
+        for (int i = 0; i < 9; ++i) b.uv[i] = RD32(ua + 4 * i);
+        const uint32_t tex = RD32(self + 8);
+        if (tex) {
+            if (b.uv[8] & 0xff) {                        // the flag byte at +0x20: texels, made [0, 1]
+                const float w = u2f(RD32(tex + 0x10)), h = u2f(RD32(tex + 0x14));
+                b.uv[8] &= ~0xffu;
+                for (int i = 0; i < 8; ++i) b.uv[i] = bitsf(fbits(b.uv[i]) / (i & 1 ? h : w));
+            }
+            const float su = RDF(tex + 0x20), sv = RDF(tex + 0x24);
+            for (int i = 0; i < 8; ++i) b.uv[i] = bitsf((i & 1 ? sv : su) * fbits(b.uv[i]));
+            if ((flags & 0x10) && !(RD32(tex + 0x30) && RD32(tex + 0x34))) {
+                const float x0 = fbits(b.q[0]);
+                if (x0 == fbits(b.q[4])) {               // ucomiss x0, x2 equal: the quad snapped to pixels
+                    // roundf of the corner times the scale, divided by it in the x87's double precision
+                    const float rx0 = (float)((double)x86_roundf(x0 * scale) / (double)scale);
+                    b.q[4] = b.q[0] = bitsf(rx0);
+                    const float ry0 = (float)((double)x86_roundf(scale * fbits(b.q[1])) / (double)scale);
+                    b.q[3] = b.q[1] = bitsf(ry0);
+                    const float rx3 = (float)((double)x86_roundf(scale * fbits(b.q[6])) / (double)scale);
+                    b.q[6] = b.q[2] = bitsf(rx3);
+                    const float ry3 = (float)((double)x86_roundf(scale * fbits(b.q[7])) / (double)scale);
+                    b.q[7] = b.q[5] = bitsf(ry3);
+                }                                       // else eight roundf calls whose results are dropped
+            }
+        }
+        if (flags & 4) {                                // premultiplied alpha, each corner's colour
+            for (int k2 = 0; k2 < 4; ++k2) {
+                uint32_t* col = &b.q[(0x20 + 0x14 * k2) / 4];
+                const float a = fbits(col[3]);
+                col[0] = bitsf(a * fbits(col[0]));
+                col[1] = bitsf(a * fbits(col[1]));
+                col[2] = bitsf(a * fbits(col[2]));
+                col[4] = 0;
+            }
+        }
+        kept.push_back(b);
+    }
+    if (!check && count) {                              // the arguments' slots as the game's loop leaves them
+        WR32(c->r[4] + 4, uvs + 0x24 * count);
+        WR32(c->r[4] + 8, quads + 0x70 * count);
+        WR32(c->r[4] + 12, 0);
+    }
+    const uint32_t n = (uint32_t)kept.size();
+    if (result) {
+        result->n = n;
+        result->depth = RDF(kDepth);
+    }
+    if (!n) return 0;
+    uint32_t fmt = RD32(self + 0x24), stride = 0;
+    for (uint32_t a = 0; a < RD32(fmt + 0x10); ++a) {
+        const uint32_t size = attr_size(RD32(RD32(fmt + 0x0C) + 8 * a + 4));
+        if (!size && !check) {
+            const uint32_t args[2] = {0x10, 0xB83384};
+            guest_call(c, 0xa112c0, 2, args, false);
+        }
+        stride += size;
+    }
+    BatchWrite out;
+    out.buffer = 0;
+    if (check) {
+        result->stride = stride;
+        result->image.assign((size_t)n * 4 * stride, 0);
+        result->mask.assign((size_t)n * 4 * stride, 0);
+        out.image = &result->image;
+        out.mask = &result->mask;
+    } else {
+        const uint32_t bytes = n * stride * 4;
+        c->r[1] = self + 0x34;
+        out.buffer = guest_call(c, RD32(RD32(self + 0x34) + 8), 1, &bytes, true);
+    }
+    const uint32_t target = RD32(kTarget);
+    const uint8_t fl = (uint8_t)RD32(kFlags);
+    const uint32_t origin = (!target && !(fl & 0x40)) ? 0xC7B640u : (!target || (fl & 0x80)) ? 0xC79984u : 0xC7B640u;
+    const float ox = RDF(origin), oy = RDF(origin + 4);
+    float depth = RDF(kDepth);
+    const float step = RDF(0xBAA06C);
+    for (uint32_t j = 0; j < n; ++j) {
+        const BatchQuad& b = kept[j];
+        uint32_t at = j * 4 * stride;
+        fmt = RD32(self + 0x24);
+        for (uint32_t a = 0; a < RD32(fmt + 0x10); ++a) {
+            const uint32_t type = RD32(RD32(fmt + 0x0C) + 8 * a + 4);
+            if (type == 5) {                             // position: the origin plus the corner, the running depth
+                for (uint32_t k = 0; k < 4; ++k) {
+                    out.word(at + k * stride, bitsf(ox + fbits(b.q[2 * k])));
+                    out.word(at + k * stride + 4, bitsf(oy + fbits(b.q[2 * k + 1])));
+                    out.word(at + k * stride + 8, bitsf(depth));
+                }
+            } else if (type == 6) {                      // colour
+                for (uint32_t k = 0; k < 4; ++k)
+                    for (int i = 0; i < 4; ++i) out.word(at + k * stride + 4 * i, b.q[(0x20 + 0x14 * k) / 4 + i]);
+            } else if (type == 7) {                      // texture coordinates
+                for (uint32_t k = 0; k < 4; ++k) {
+                    out.word(at + k * stride, b.uv[2 * k]);
+                    out.word(at + k * stride + 4, b.uv[2 * k + 1]);
+                }
+            }
+            const uint32_t size = attr_size(type);
+            if (!size && !check) {
+                const uint32_t args[2] = {0x10, 0xB83384};
+                guest_call(c, 0xa112c0, 2, args, false);
+            }
+            at += size;
+        }
+        depth = depth - step;
+        if (!check) WRF(kDepth, depth);
+    }
+    if (result) result->depth = depth;
+    return out.buffer;
+}
+}  // namespace
+
+// F_a671b0 (this ecx; the texture coordinates, the quads, their count, a word; ret 0x10)
+extern "C" int hle_sprite_batch(X86* c) {
+    static int busy = 0;                                // a batch inside the allocator's work: the game's code
+    if (!g_batchHooks || g_batchInCheck || busy) return 0;
+    struct Busy {
+        Busy() { ++busy; }
+        ~Busy() { --busy; }
+    } guard;
+    const uint32_t self = c->r[1], esp = c->r[4];
+    const uint32_t uvs = RD32(esp + 4), quads = RD32(esp + 8), count = RD32(esp + 12);
+    const uint32_t seh = c->fs_base ? RD32(c->fs_base) : 0;
+    if (g_batchCheck) {
+        BatchResult want;
+        sprite_batch(c, self, uvs, quads, count, true, &want);
+        const uint32_t args[4] = {uvs, quads, count, RD32(esp + 16)};
+        c->r[1] = self;
+        g_batchInCheck = true;
+        const uint32_t buffer = guest_call(c, kBatch, 4, args, true);
+        g_batchInCheck = false;
+        ++g_batchChecked;
+        bool same = (buffer != 0) == (want.n != 0) && bitsf(RDF(kDepth)) == bitsf(want.depth);
+        for (size_t i = 0; same && buffer && i < want.image.size(); ++i)
+            if (want.mask[i] && RD8(buffer + (uint32_t)i) != want.image[i]) same = false;
+        if (!same && ++g_batchDiffer <= 20)
+            recomp_log("batch check: %u quads (%u kept, stride %u): the game's buffer %08x depth %08x, the host's depth %08x",
+                       count, want.n, want.stride, buffer, bitsf(RDF(kDepth)), bitsf(want.depth));
+        if ((g_batchChecked & (g_batchChecked - 1)) == 0 && g_batchChecked >= 1024)
+            recomp_log("batch check: %llu batches compared, %llu differ", (unsigned long long)g_batchChecked,
+                       (unsigned long long)g_batchDiffer);
+        c->r[4] = esp + 4 + 0x10;
+        return 1;
+    }
+    c->r[0] = sprite_batch(c, self, uvs, quads, count, false, 0);
+    c->r[1] = seh;                                      // the game's leaves its exception frame's link in ecx
+    c->r[4] = esp + 4 + 0x10;
+    return 1;
+}

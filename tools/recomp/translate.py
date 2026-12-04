@@ -195,6 +195,12 @@ HOST = {
     0x41d540: 'hle_cos_wrap',                 # and cos
     0x6a8120: 'hle_depth_key',                # a sprite's depth key: max(floor(x * 100 + 10030.5), 10000), unsigned
     0xaefca0: 'hle_ftoui',                    # the CRT's float to unsigned (eax)
+    # the render order (shims_rplus.cpp): an entity's depth (virtual slot 13; this ecx; ret) and its insertion into the
+    # room's depth-ordered render list (this ecx, the entity; ret 4), ~90,000 depths in a mass death's frame
+    0x6b1000: 'hle_entity_depth',
+    0x418500: 'hle_entity_list_add',
+    # a sprite's quads to the batch's vertices (shims_rplus.cpp; this ecx, uvs, quads, count, a word; ret 0x10)
+    0xa671b0: 'hle_sprite_batch',
     # the image cache (hle_image.cpp): KAGE::Graphics::ImagePng's decode and its upload
     0xa64a50: 'hle_image_decode',             # decode (this ecx, the stream, a word; ret 8)
     0xa69b30: 'hle_image_upload',             # upload (this ecx, the buffer's pointer's address; ret 4)

@@ -150,8 +150,9 @@ bool host_thread_start(void (*fn)(void*), void* arg, uint32_t stackBytes, const 
 int recomp_run(const RecompConfig& cfg);
 void shims_after_load();                 // shims_all.cpp: guest-side set-up once memory exists
 const RecompConfig& recomp_config();
-// A path the game uses -> the host path: relative paths are the game folder's, the Windows profile's
-// "documents/my games/..." folder is the save folder.
+// A path the game uses -> the host path: relative paths and those below recomp_game_root() are the game folder's, the
+// Windows profile's "documents/my games/..." folder is the save folder.
+const char* recomp_game_root();            // the game's current folder (GetCurrentDirectoryA), absolute as on Windows
 std::string recomp_host_path(const std::string& guestPath);
 std::string recomp_host_path(const std::string& guestPath, bool write);   // write: in the overlay or save folder
 bool recomp_host_exists(const std::string& hostPath, bool* isDir);

@@ -10,6 +10,9 @@ your Steam game folder (a file open dialog), then writes into ./isaac360, making
   game/images.i360pak    the prepared image pack: every RGBA PNG of those archives decoded as the game decodes it
                          and packed as the console's runtime packs a texture, so each image's first load reads it
                          ready to use (tools/convert/image_pack.py; made again when an archive is newer)
+  game/mods/...          the mods in the Steam folder's mods/ (where Steam Workshop puts the ones you subscribe to),
+                         '+' in their names as '^' (the console's drives refuse '+'); mods put in game/mods by hand
+                         get the same renaming each time this runs
   dlls/                  Lua5.3.3r.dll (from the game) and msvcp140.dll (from Windows), rebased to the addresses the
                          translation uses (tools/recomp/rebase.py); an msvcp140.dll already there is used as it is
                          (the one the XEX was translated from, build/recomp/dlls, can be put there first, and the
@@ -132,6 +135,33 @@ def copy_game(game, out):
     print('  %d files, %.1f MB (%d copied)' % (len(files), total / 1048576.0, copied))
 
 
+def copy_mods(game, out):
+    """The Steam folder's mods (Steam Workshop puts subscribed mods in the game folder's mods/) to game/mods, and '+'
+    in the names of mods put in game/mods by hand renamed '^': the console's drives refuse '+'
+    (stage_console.console_name)."""
+    mods = os.path.join(out, 'game', 'mods')
+    src = os.path.join(game, 'mods')
+    names = [n for n in sorted(os.listdir(src)) if os.path.isfile(os.path.join(src, n, 'metadata.xml'))] \
+        if os.path.isdir(src) else []
+    for n in names:
+        files, copied, total = stage_console.copy_mod(os.path.join(src, n), mods)
+        print('  %s: %d files, %.1f MB (%d copied)' % (n, files, total / 1048576.0, copied))
+    renamed = 0
+    for folder, dirs, files in os.walk(mods, topdown=False):
+        for n in dirs + files:
+            if '+' in n:
+                to = os.path.join(folder, stage_console.console_name(n))
+                if os.path.exists(to):
+                    print('  not renamed (%s is there): %s' % (to, os.path.join(folder, n)))
+                else:
+                    os.rename(os.path.join(folder, n), to)
+                    renamed += 1
+    if renamed:
+        print('  %d names in game\\mods renamed: \'+\' to \'^\'' % renamed)
+    if not names and not renamed:
+        print('  none in %s' % src)
+
+
 def image_base(path):
     data = open(path, 'rb').read(4096)
     pe = struct.unpack_from('<I', data, 0x3c)[0]
@@ -167,6 +197,8 @@ def convert(game, out):
     os.makedirs(out, exist_ok=True)
     print('Copying the game files...')
     copy_game(game, out)
+    print('Copying mods...')
+    copy_mods(game, out)
     print('Converting the sound archives (a few minutes)...')
     console_sfx.convert(game, os.path.join(out, 'game', 'resources', 'packed'))
     packed = os.path.join(out, 'game', 'resources', 'packed')

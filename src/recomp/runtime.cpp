@@ -54,6 +54,39 @@ static std::mutex g_pathLock;
 static std::unordered_map<std::string, std::string> g_pathCache;
 static std::unordered_map<std::string, bool> g_madeDirs;
 
+// Folders known to be there or not, by their lower-case host path (FAT32 and Windows ignore case). The game checks
+// each file it loads in every mod's resources folders (two a mod: resources and resources-dlc3), most of them missing,
+// and each check was a stat on the console's USB drive: a file in a folder known to be missing is answered at once.
+// Folders appear only through make_dirs (the game removes none).
+static std::mutex g_dirLock;
+static std::unordered_map<std::string, bool> g_dirThere;
+
+static std::string dir_key(const std::string& dir) {
+    std::string k = dir;
+    for (size_t i = 0; i < k.size(); ++i) k[i] = (char)tolower((unsigned char)k[i]);
+    while (k.size() > 1 && k[k.size() - 1] == '/') k.erase(k.size() - 1);
+    return k;
+}
+
+static void dir_made(const std::string& dir) {
+    std::lock_guard<std::mutex> l(g_dirLock);
+    g_dirThere[dir_key(dir)] = true;
+}
+
+static bool dir_there(const std::string& dir) {
+    std::string k = dir_key(dir);
+    {
+        std::lock_guard<std::mutex> l(g_dirLock);
+        std::unordered_map<std::string, bool>::iterator it = g_dirThere.find(k);
+        if (it != g_dirThere.end()) return it->second;
+    }
+    struct stat st;
+    bool there = stat(dir.c_str(), &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR;
+    std::lock_guard<std::mutex> l(g_dirLock);
+    g_dirThere[k] = there;
+    return there;
+}
+
 static void make_dirs(const std::string& path) {
     for (size_t i = 1; i < path.size(); ++i)
         if (path[i] == '/') {
@@ -65,6 +98,7 @@ static void make_dirs(const std::string& path) {
             mkdir(dir.c_str(), 0777);
 #endif
             g_madeDirs[dir] = true;
+            dir_made(dir);
         }
 }
 
@@ -73,17 +107,47 @@ bool recomp_host_exists(const std::string& path, bool* isDir) {
     if (vf_writing(path)) vf_drain();   // a file the writer thread has yet to open is still to come
     std::string p = path;
     while (p.size() > 1 && p[p.size() - 1] == '/') p.erase(p.size() - 1);
+    size_t slash = p.find_last_of('/');
+    if (slash != std::string::npos && slash > 0 && !dir_there(p.substr(0, slash))) return false;
     struct stat st;
     if (stat(p.c_str(), &st) != 0) return false;
     if (isDir) *isDir = (st.st_mode & S_IFMT) == S_IFDIR;
     return true;
 }
 
+// The game's current folder. Windows gives an absolute path, and the game builds its mods folder ("%s/" "mods/") and
+// its mods' data folder from it, then opens absolute paths from the disk (an existence check, then the file) and
+// relative ones only through the file index it made at start-up. With "." for the folder a mod's files were looked up
+// in that index as "./mods/<mod>//metadata.xml", which never matches the index's "mods/<mod>/metadata.xml": no mod
+// loaded, and the game wrote a new metadata.xml over the mod's own. Host paths take the root off again.
+const char* recomp_game_root() { return "C:\\isaac360"; }
+
+// s (with '/' for '\') below the game root -> relative to the game folder
+static bool strip_game_root(std::string& s) {
+    static const char root[] = "c:/isaac360";
+    const size_t n = sizeof(root) - 1;
+    if (s.size() < n || (s.size() > n && s[n] != '/')) return false;
+    for (size_t i = 0; i < n; ++i)
+        if (tolower((unsigned char)s[i]) != root[i]) return false;
+    size_t at = n;
+    while (at < s.size() && s[at] == '/') ++at;
+    s.erase(0, at);
+    return true;
+}
+
+// a relative path with no "./" parts or doubled slashes ("mods/<mod>//metadata.xml" is how the game spells them)
+static void tidy_relative(std::string& s) {
+    while (s.compare(0, 2, "./") == 0) s.erase(0, 2);
+    for (size_t at; (at = s.find("//")) != std::string::npos;) s.erase(at, 1);
+    for (size_t at; (at = s.find("/./")) != std::string::npos;) s.erase(at, 2);
+}
+
 // a guest path as the cache compares them: slashes, no leading "./" or trailing "/", lower case (FAT32 and Windows
 // ignore case)
 static std::string path_key(std::string s) {
     for (size_t i = 0; i < s.size(); ++i) s[i] = s[i] == '\\' ? '/' : (char)tolower((unsigned char)s[i]);
-    while (s.compare(0, 2, "./") == 0) s.erase(0, 2);
+    strip_game_root(s);
+    tidy_relative(s);
     while (!s.empty() && s[s.size() - 1] == '/') s.erase(s.size() - 1);
     return s;
 }
@@ -103,8 +167,9 @@ static void forget_written(const std::string& p) {
 }
 
 // The console's drives take no '+' in a name (0xC0000033, console boot 29), and Repentance+ saves in "Binding of
-// Isaac Repentance+" as "rep+persistentgamedata1.dat": the save folder's and the overlay's names have '^' for it (no
-// name of the game's has one), and listings give it back (recomp_guest_name).
+// Isaac Repentance+" as "rep+persistentgamedata1.dat": host names have '^' for it in every folder (no name of the
+// game's has one; mods do, such as EID's "descriptions/ab+" its Lua requires, and tools/360convert.py renames them),
+// and listings give it back (recomp_guest_name).
 static std::string saved_name(std::string s) {
     for (size_t i = 0; i < s.size(); ++i)
         if (s[i] == '+') s[i] = '^';
@@ -131,15 +196,17 @@ std::string recomp_host_path(const std::string& p, bool write) {
     std::string key = s, out;
     size_t mg = s.find("documents/my games/");
     if (mg == std::string::npos) mg = s.find("Documents/My Games/");
-    bool absolute = (s.size() > 1 && s[1] == ':') || (!s.empty() && s[0] == '/');
+    bool rooted = mg == std::string::npos && strip_game_root(s);
+    bool absolute = !rooted && ((s.size() > 1 && s[1] == ':') || (!s.empty() && s[0] == '/'));
     if (mg != std::string::npos) {
         out = g_cfg.saveDir + "/" + saved_name(s.substr(mg + 10));
         if (write) make_dirs(out);
     } else if (absolute) {
         out = s;
     } else {
-        while (s.compare(0, 2, "./") == 0) s.erase(0, 2);
-        std::string overlay = g_cfg.saveDir + "/overlay/" + saved_name(s);
+        tidy_relative(s);
+        s = saved_name(s);
+        std::string overlay = g_cfg.saveDir + "/overlay/" + s;
         if (write) {
             make_dirs(overlay);
             return overlay;
@@ -150,7 +217,12 @@ std::string recomp_host_path(const std::string& p, bool write) {
             out = g_cfg.dataOverlay + "/" + s;
         else out = g_cfg.gameDir + "/" + s;
     }
-    if (!write) g_pathCache[key] = out;
+    if (!write) {
+        // a path in a missing folder is not kept: the folder cache answers it as quickly, and the game probes every
+        // mod's resources folders for each file it loads, which kept a path for every file loaded times every mod
+        size_t slash = out.find_last_of('/');
+        if (slash == std::string::npos || slash == 0 || dir_there(out.substr(0, slash))) g_pathCache[key] = out;
+    }
     return out;
 }
 
@@ -169,13 +241,16 @@ std::vector<std::string> recomp_host_dirs(const std::string& p) {
     for (size_t i = 0; i < s.size(); ++i)
         if (s[i] == '\\') s[i] = '/';
     std::vector<std::string> all, out;
-    bool absolute = (s.size() > 1 && s[1] == ':') || (!s.empty() && s[0] == '/');
-    if (s.find("documents/my games/") != std::string::npos || s.find("Documents/My Games/") != std::string::npos ||
-        absolute) {
+    bool docs = s.find("documents/my games/") != std::string::npos || s.find("Documents/My Games/") != std::string::npos;
+    bool rooted = !docs && strip_game_root(s);
+    bool absolute = !rooted && ((s.size() > 1 && s[1] == ':') || (!s.empty() && s[0] == '/'));
+    if (docs || absolute) {
         all.push_back(recomp_host_path(s));
     } else {
-        while (s.compare(0, 2, "./") == 0) s.erase(0, 2);
-        all.push_back(g_cfg.saveDir + "/overlay/" + saved_name(s));
+        tidy_relative(s);
+        if (s.empty()) s = ".";
+        s = saved_name(s);
+        all.push_back(g_cfg.saveDir + "/overlay/" + s);
         if (!g_cfg.dataOverlay.empty()) all.push_back(g_cfg.dataOverlay + "/" + s);
         all.push_back(g_cfg.gameDir + "/" + s);
     }

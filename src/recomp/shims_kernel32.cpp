@@ -474,7 +474,13 @@ void k_GetProcAddress(X86* c) {
 // ------------------------------------------------------------------------------------------------ files and folders
 std::string host_path(const std::string& p) { return recomp_host_path(p); }
 void k_GetCurrentDirectoryA(X86* c) {
-    std::string d = ".";                       // relative paths resolve against the game folder (host_path)
+    // absolute as on Windows (runtime.cpp recomp_game_root: the game opens mods by absolute paths); host_path maps
+    // it to the game folder. Like Windows, a buffer too small gets nothing and the size it needs with the terminator.
+    std::string d = recomp_game_root();
+    if (!ARG(c, 1) || ARG(c, 0) <= d.size()) {
+        RET_STD(c, 2, (uint32_t)d.size() + 1);
+        return;
+    }
     guest_write_str(ARG(c, 1), d, ARG(c, 0));
     RET_STD(c, 2, (uint32_t)d.size());
 }
@@ -483,6 +489,10 @@ void k_GetFullPathNameW(X86* c) {
     // returns the size it needs with the terminator, a filled one the length without it
     std::u16string w = guest_wstr(ARG(c, 0));
     uint32_t cap = ARG(c, 1), buf = ARG(c, 2);
+    if (getenv("ISAAC360_TRACE_FILES")) {
+        std::string n(w.begin(), w.end());
+        recomp_log("GetFullPathNameW %s", n.c_str());
+    }
     if (ARG(c, 3)) WR32(ARG(c, 3), 0);
     if (!buf || cap <= w.size()) {
         RET_STD(c, 4, (uint32_t)w.size() + 1);

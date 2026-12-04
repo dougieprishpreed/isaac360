@@ -142,6 +142,17 @@ static inline double x86_nearbyint(double x) {
     return t == 0.0 ? (x < 0.0 ? -0.0 : 0.0) : t;     /* x is no zero here: a result of zero takes its sign */
 }
 static inline double x86_trunc(double x) { return x < 0.0 ? x86_ceil(x) : x86_floor(x); }
+/* roundf (halves away from zero): the truncation, then a step where the exact remainder reaches a half; |x| >= 2^23,
+   NaN and infinities are their own. Checked bit for bit against roundf on a million floats. */
+static inline float x86_roundf(float x) {
+    const double d = x;
+    if (!(fabs(d) < 8388608.0)) return x;
+    double t = x86_trunc(d);
+    const double f = d - t;
+    if (f >= 0.5) t += 1.0;
+    else if (f <= -0.5) t -= 1.0;
+    return (float)t;
+}
 
 /* x87 80-bit extended <-> double (the stack holds doubles) */
 static inline void WRF80(uint32_t a, double d) {
