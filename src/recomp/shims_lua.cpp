@@ -33,6 +33,13 @@
 #include <mutex>
 #include <string>
 
+#include <limits.h>
+#if !defined(LLONG_MAX) && defined(__LONG_LONG_MAX__)
+// the console's C++ headers leave these out, and luaconf.h takes LLONG_MAX as the sign that long long exists
+// (its C library, built as gnu99, has them: lua_Integer is long long in both)
+#define LLONG_MAX __LONG_LONG_MAX__
+#define LLONG_MIN (-LLONG_MAX - 1LL)
+#endif
 #define ISAAC360_LUA 1
 extern "C" {
 #include "lua.h"
