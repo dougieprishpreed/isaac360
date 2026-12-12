@@ -14,6 +14,7 @@ void shims_al_register();
 void shims_input_register();
 void shims_crt2_register();
 void shims_crt3_register();
+void shims_lua_register();
 uint32_t gl_get_proc(const std::string& name);
 
 namespace {
@@ -60,6 +61,7 @@ void shims_register_all() {
     shims_input_register();
     shims_crt2_register();
     shims_crt3_register();
+    shims_lua_register();
 }
 
 void shims_after_load() {

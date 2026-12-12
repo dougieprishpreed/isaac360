@@ -6,7 +6,7 @@ Nothing from the game is included here. You build the console files from your ow
 
 ## What makes it different
 
-**The PC game's own code, on the Xbox 360.** The Xbox 360 can't run x86 programs, and this isn't a remake or an emulator. Every function of the Windows game, its Lua library and its C++ library is translated ahead of time into C and compiled for the console's PowerPC CPU. The game then runs as itself: its rules, item effects, secrets and timing are the originals, not reimplementations.
+**The PC game's own code, on the Xbox 360.** The Xbox 360 can't run x86 programs, and this isn't a remake or an emulator. Every function of the Windows game and its C++ library is translated ahead of time into C and compiled for the console's PowerPC CPU, and the game's Lua 5.3.3 is built from Lua's own source. The game then runs as itself: its rules, item effects, secrets and timing are the originals, not reimplementations.
 
 **OpenGL on Vulkan on the Xbox 360.** The game draws with OpenGL, which the Xbox 360 never had. The port implements the OpenGL calls the game makes on top of Vulkan. That runs on the console's GPU through vulkan4xenon, an open Vulkan driver for the Xbox 360's Xenos GPU. The game's shaders are converted ahead of time (GLSL to SPIR-V, then to Xenos microcode), so the console needs no shader compiler while you play.
 

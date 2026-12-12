@@ -158,4 +158,11 @@ const ShimDef kCrt2[] = {
 };
 }
 
+// native Lua's math.random (shims_lua.cpp): the game's rand() generator, as the DLL shared the CRT's with it
+uint32_t crt_rand_next() {
+    g_rand = g_rand * 214013u + 2531011u;
+    return (g_rand >> 16) & 0x7fff;
+}
+void crt_srand(uint32_t seed) { g_rand = seed; }
+
 void shims_crt2_register() { shim_register(kCrt2, (int)(sizeof(kCrt2) / sizeof(kCrt2[0]))); }

@@ -515,6 +515,9 @@ struct AuditWindow {
     uint32_t pipes;                                 // pipelines made, and their ms
     double pipeMs;
     uint32_t limit;                                 // "[N frames]": the window closes by itself after N (0: no limit)
+    uint64_t allocs0;                               // the guest heap's allocations when it opened (GuestHeapStats)
+    uint64_t luaCalls0;                             // native Lua's allocator calls then (shims_lua_alloc_calls)
+    LuaGcStats gc0;                                 // and its collector steps (shims_lua_gc_stats)
     GlVkWork last;
 };
 static AuditWindow g_audit;
@@ -523,14 +526,21 @@ static bool g_auditOn = false;
 static void log_audit() {
     if (!g_auditOn || !g_audit.frames) return;
     AuditWindow& a = g_audit;
+    GuestHeapStats h;
+    guest_heap_stats(&h);
+    const double allocs = (double)(h.allocs - a.allocs0) / a.frames;
+    LuaGcStats gc;
+    shims_lua_gc_stats(&gc, false);
     recomp_log("audit %s: %u frames; game work %.2f ms a frame, worst %.2f (frame %u), %u over 2.8 ms, %u over 5.6; the "
                "GPU's %.2f, worst %.2f (frame %u); fill %.2f + %.2f plain + %.2f other Mpx a frame, sprites (both) at "
                "most %.2f (frame %u); %u pipelines made in %.1f ms; %.2f s shown at %.1f fps, %u frames over 17.5 ms, %u "
-               "over 34", a.what.c_str(), a.frames, a.work / a.frames,
+               "over 34; %.0f heap allocations a frame, Lua's allocator %.0f; Lua's collector %.2f ms a frame, step %u KB, %u cycles, heap %u KB (at most %u)", a.what.c_str(), a.frames, a.work / a.frames,
                a.workMax, a.workMaxFrame, a.over3, a.over6, a.gpuFrames ? a.gpu / a.gpuFrames : 0.0, a.gpuMax,
                a.gpuMaxFrame, a.fillSprite / a.frames / 1e6, a.fillPlain / a.frames / 1e6, a.fillOther / a.frames / 1e6,
                a.fillMax / 1e6, a.fillMaxFrame, a.pipes, a.pipeMs, a.wall / 1000.0,
-               a.wall > 0 ? a.frames * 1000.0 / a.wall : 0.0, a.over17, a.over34);
+               a.wall > 0 ? a.frames * 1000.0 / a.wall : 0.0, a.over17, a.over34, allocs,
+               (double)(shims_lua_alloc_calls() - a.luaCalls0) / a.frames, (gc.ns - a.gc0.ns) / 1e6 / a.frames,
+               gc.lastKB, gc.cycles - a.gc0.cycles, gc.heapKB, gc.heapMaxKB);
 }
 
 // A stress test (tools/stress_test.lua) closes each scenario's window with "audit: between". With ISAAC360_PROFILE=room
@@ -565,6 +575,11 @@ void gl_audit_mark(const char* what) {
     }
     memset(&g_audit.last, 0, sizeof(g_audit.last));
     if (gl_vk_enabled()) gl_vk_work(&g_audit.last);
+    GuestHeapStats h;
+    guest_heap_stats(&h);
+    g_audit.allocs0 = h.allocs;
+    g_audit.luaCalls0 = shims_lua_alloc_calls();
+    shims_lua_gc_stats(&g_audit.gc0, true);
     g_auditOn = true;
 }
 

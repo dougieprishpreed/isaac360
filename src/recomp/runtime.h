@@ -82,6 +82,12 @@ uint32_t guest_call(X86* c, uint32_t fn, int nargs, const uint32_t* args, bool s
 // a host function callable from guest code at a thunk address (callbacks the shims hand out)
 uint32_t thunk_for(ShimFn fn, const char* name);
 const char* current_thunk_name();       // the import or thunk being run (for shared trap shims)
+void guest_set_thunk_name(X86* c, const char* name);   // as a return to that import would (native Lua's errors)
+bool shims_lua_native();
+uint64_t shims_lua_alloc_calls();
+// the game's per-frame collector steps (lastKB: the step it asked for) and the heap its GCCOUNT calls saw
+struct LuaGcStats { uint64_t ns; uint32_t steps, lastKB, cycles, heapKB, heapMaxKB; };
+void shims_lua_gc_stats(LuaGcStats* out, bool restartMax);   // restartMax: heapMaxKB starts again from now   // native Lua's allocator calls so far (allocations, growths, frees)                 // shims_lua.cpp: native Lua serves the game's Lua imports (ISAAC360_NATIVE_LUA)
 double recomp_seconds_running();          // seconds since the program started (its static initialisers)
 
 // threads: the context of the calling host thread

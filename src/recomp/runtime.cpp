@@ -1507,6 +1507,13 @@ static void call_diagnostics_after(X86* c, const Thunk& t) {
     guest_backtrace(c);
     g_stackWatched = RD32(g_stackWatch);
 }
+// native Lua's error exits (shims_lua.cpp): the import the thread was in when the protected call began
+void guest_set_thunk_name(X86* c, const char* name) {
+    GuestThread* th = guest_thread(c);
+    th->thunkName = name;
+    if (th->sampleSlot >= 0) g_sampleThunk[th->sampleSlot] = name;
+}
+
 static void call_thunk(X86* c, uint32_t target) {
     uint32_t i = (target - kThunkBase) / 16;
     if (i >= g_thunks.size()) recomp_fatal(c, "call to a bad thunk %08x", target);
@@ -2540,6 +2547,16 @@ static bool map_imports(Image& im) {
     for (size_t i = 0; i < im.imports.size(); ++i) {
         const std::string& name = im.imports[i].second;
         size_t bang = name.find('!');
+        // the game's Lua5.3.3r.dll imports: the native Lua (shims_lua.cpp), all of them, unless ISAAC360_NATIVE_LUA=0
+        if (name.compare(0, 14, "lua5.3.3r.dll!") == 0 && shims_lua_native()) {
+            std::unordered_map<std::string, ShimFn>::iterator it = g_shims.find(name);
+            if (it == g_shims.end()) {
+                recomp_log("Lua: no native shim for %s", name.c_str());
+                complete = false;
+            }
+            WR32(im.imports[i].first, add_thunk(it != g_shims.end() ? it->second : missing_import, name));
+            continue;
+        }
         bool bound = false;
         for (size_t k = 0; k < g_images.size() && !bound; ++k) {
             std::string file = g_images[k].path.substr(g_images[k].path.find_last_of("/\\") + 1);
