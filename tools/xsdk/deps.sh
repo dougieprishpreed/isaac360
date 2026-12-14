@@ -8,8 +8,12 @@
 # and vulkan4xenon-display-output (v4x_set_display_output: the display and swapchain at that size), and
 # vulkan4xenon-push-constants (256 bytes of push constants, not 128: Repentance+'s champion shader takes 144), and
 # vulkan4xenon-forget-destroyed-images (eDRAM's parts no longer name an image once it is destroyed: one made later at
-# its address was taken for one eDRAM held, and a pass loading it drew over stale pixels). A patch already
-# in its checkout is left as it is; one that no longer applies (a new upstream head) stops here.
+# its address was taken for one eDRAM held, and a pass loading it drew over stale pixels), and xsdk-interlaced-output
+# (clover360's patch merged onto xsdk-display-output: 1280x720 scaled onto 1080i and 480i outputs as the kernel scales
+# its own surface there, where both modes kept the kernel's 640x480 and vulkan4xenon's swapchain failed; progressive
+# outputs write the registers they did before). Each checkout is matched against its HEAD with the first k patches
+# applied, so the rest are applied in order; a checkout with other changes, or a patch that no longer applies (a new
+# upstream head), stops here.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DEPS="${DEPS:-/opt/isaac360-xsdk/deps}"
@@ -17,12 +21,26 @@ TOOLCHAIN="${TOOLCHAIN:-/opt/ctr360-xsdk/toolchain/bin/powerpc-xsdk-elf-}"
 JOBS="${JOBS:-2}"
 for repo in xsdk vulkan4xenon; do
   [ -d "$DEPS/$repo/.git" ] || git clone -q "https://github.com/xenosworks/$repo.git" "$DEPS/$repo"
-  for p in "$ROOT"/tools/xsdk/patches/"$repo"-*.patch; do
-    if git -C "$DEPS/$repo" apply --reverse --check "$p" 2>/dev/null; then
-      continue
+  patches=( "$ROOT"/tools/xsdk/patches/"$repo"-*.patch )
+  # A patch on top of another can't be reverse-checked alone, so the working tree is compared with HEAD plus each run
+  # of the first k patches, built in a scratch index.
+  index="$(mktemp -u)"
+  applied=-1
+  for ((k = ${#patches[@]}; k >= 0 && applied < 0; k--)); do
+    GIT_INDEX_FILE="$index" git -C "$DEPS/$repo" read-tree HEAD
+    fits=1
+    for ((i = 0; i < k; i++)); do
+      GIT_INDEX_FILE="$index" git -C "$DEPS/$repo" apply --cached "${patches[i]}" 2>/dev/null || { fits=0; break; }
+    done
+    if [ "$fits" = 1 ] && GIT_INDEX_FILE="$index" git -C "$DEPS/$repo" diff --quiet; then
+      applied=$k
     fi
-    git -C "$DEPS/$repo" apply "$p" || { echo "$(basename "$p") no longer applies to $repo $(git -C "$DEPS/$repo" rev-parse --short HEAD)" >&2; exit 1; }
-    echo "applied $(basename "$p")"
+  done
+  rm -f "$index"
+  [ "$applied" -ge 0 ] || { echo "$repo $(git -C "$DEPS/$repo" rev-parse --short HEAD) has changes other than isaac360's patches" >&2; exit 1; }
+  for ((i = applied; i < ${#patches[@]}; i++)); do
+    git -C "$DEPS/$repo" apply "${patches[i]}" || { echo "$(basename "${patches[i]}") no longer applies to $repo $(git -C "$DEPS/$repo" rev-parse --short HEAD)" >&2; exit 1; }
+    echo "applied $(basename "${patches[i]}")"
   done
 done
 make -C "$DEPS/xsdk" -j"$JOBS" TOOLCHAIN="$TOOLCHAIN" build/libxsdk.a build/host/libxsc.so >/dev/null

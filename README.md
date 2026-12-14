@@ -10,7 +10,7 @@ Nothing from the game is included here. You build the console files from your ow
 
 **OpenGL on Vulkan on the Xbox 360.** The game draws with OpenGL, which the Xbox 360 never had. The port implements the OpenGL calls the game makes on top of Vulkan. That runs on the console's GPU through vulkan4xenon, an open Vulkan driver for the Xbox 360's Xenos GPU. The game's shaders are converted ahead of time (GLSL to SPIR-V, then to Xenos microcode), so the console needs no shader compiler while you play.
 
-**Native 1080p.** On a console set to 1080p, the game comes out as a true 1920x1080 picture, not a 720p one stretched by the console. Each of the game's pixels is an exact 2x2 block, as the PC version shows it at 1920x1080. The display output of xsdk and vulkan4xenon is patched for this. The game's own Filter option smooths the picture as it does on the PC.
+**Native 1080p.** On a console set to 1080p, the game comes out as a true 1920x1080 picture, not a 720p one stretched by the console. Each of the game's pixels is an exact 2x2 block, as the PC version shows it at 1920x1080. The display output of xsdk and vulkan4xenon is patched for this. The game's own Filter option smooths the picture as it does on the PC. A console set to 1080i or 480i gets the 1280x720 picture scaled to its output, as on 720p (not yet tried on a console).
 
 ## What you need
 
@@ -66,7 +66,7 @@ Copy your game folder (the one with `isaac-ng.exe`, `Lua5.3.3r.dll` and `resourc
    tools\.venv\Scripts\python tools\recomp\shaders.py
    ```
 
-4. Build `default.xex` in WSL, from the repository folder. The build applies the patches in `tools/xsdk/patches` (the 1920x1080 display) to the xsdk and vulkan4xenon checkouts and builds their libraries (`tools/xsdk/deps.sh`), so give it checkouts of its own, side by side. `XSDK_TOOLCHAIN` is where the xsdk toolchain is installed, `GLSLANG` the glslang program, and `ISAAC_XSDK_BUILD` a folder for the build's objects (by default `/opt/isaac360-xsdk/recomp`). It takes 30 to 60 minutes and writes `build/console/recomp/default.xex`.
+4. Build `default.xex` in WSL, from the repository folder. The build applies the patches in `tools/xsdk/patches` (the 1920x1080 display, 1080i and 480i outputs) to the xsdk and vulkan4xenon checkouts and builds their libraries (`tools/xsdk/deps.sh`), so give it checkouts of its own, side by side. `XSDK_TOOLCHAIN` is where the xsdk toolchain is installed, `GLSLANG` the glslang program, and `ISAAC_XSDK_BUILD` a folder for the build's objects (by default `/opt/isaac360-xsdk/recomp`). It takes 30 to 60 minutes and writes `build/console/recomp/default.xex`.
 
    ```sh
    XSDK=/path/to/deps/xsdk VULKAN4XENON=/path/to/deps/vulkan4xenon XSDK_TOOLCHAIN=/path/to/toolchain GLSLANG=/path/to/glslang tools/xsdk/build_recomp.sh

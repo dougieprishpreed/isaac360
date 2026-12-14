@@ -15,6 +15,7 @@
 #include "vfile.h"
 #include <vulkan4xenon.h>
 #include <xsdk/audio.h>
+#include <xsdk/display.h>
 #include <xsdk/kernel.h>
 #include <xsdk/log.h>
 #include <xsdk/thread.h>
@@ -634,6 +635,20 @@ void* GameMain(void*) {
     setenv("ISAAC360_WINDOW", "960x540", 0);
     const char* display = getenv("ISAAC360_DISPLAY");
     v4x_set_display_output(!(display && !strcmp(display, "720p")));
+#ifdef XSDK_DISPLAY_HAS_INTERLACE_VARIANT
+    // interlace.txt beside the XEX: how 1280x720 is scaled onto a 1080i or 480i output, for trying the alternatives
+    // on a console (xsdk/display.h, xsdk_display_interlace_variant), one number such as 0x22. Without it the scaling
+    // follows the kernel's own there; progressive outputs never read it. Set before the GL layer opens the display.
+    if (FILE* q = fopen("interlace.txt", "rb")) {
+        char text[32] = {0};
+        size_t n = fread(text, 1, sizeof(text) - 1, q);
+        fclose(q);
+        text[n] = 0;
+        unsigned long variant = strtoul(text, 0, 0);
+        xsdk_display_interlace_variant((uint32_t)variant);
+        xsdk_log_write("interlace.txt: interlaced outputs scaled by variant 0x%lX", variant);
+    }
+#endif
 
     GlVkHooks hooks;
     memset(&hooks, 0, sizeof(hooks));
