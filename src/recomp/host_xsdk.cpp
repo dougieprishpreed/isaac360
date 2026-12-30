@@ -796,10 +796,31 @@ void InstallFaultHandler() {
     const uint32_t h = (uint32_t)(uintptr_t)FaultHandler;
     ((SetHandler)set)(h, h);
 }
+
+// The kernel forgets a title's video mode when the title ends but leaves the output in it. A D3D title sets the output
+// back to the kernel's mode as its device starts (XAM's VideoModeInitialize calls VdSetDisplayMode); xsdk at our pin
+// doesn't, so after a title that left another mode the display would open for the mode the kernel reports and no
+// vblank come: Balatro360 hung at its splash that way (its issues #5 and #7). The same call as its
+// takeKernelVideoMode, from xenosworks/xsdk#22, made before anything opens the display. The 0x40000000 flag stays as
+// the output has it (bit 0 of register 0x1E4E).
+void TakeKernelVideoMode() {
+    volatile uint32_t* const regs = (volatile uint32_t*)0x7FC80000;
+    const uint32_t kViewportSize = 0x1961;               // AVIVO_D1MODE_VIEWPORT_SIZE
+    const uint32_t kModeFlag = 0x1E4E;
+    const uint32_t before = regs[kViewportSize];
+    if (!before) return;                                 // no display controller
+    const uint32_t flags = (regs[kModeFlag] & 1) ? 0x40000000u : 0u;
+    const uint32_t result = VdSetDisplayMode(flags);
+    const uint32_t after = regs[kViewportSize];
+    xsdk_log_write("display: VdSetDisplayMode(0x%08X) = 0x%08X, viewport %ux%u%s%ux%u", (unsigned)flags,
+                   (unsigned)result, (unsigned)(before >> 16), (unsigned)(before & 0xFFFF),
+                   before == after ? ", unchanged at " : ", now ", (unsigned)(after >> 16), (unsigned)(after & 0xFFFF));
+}
 }  // namespace
 
 int main() {
     InstallFaultHandler();
+    TakeKernelVideoMode();
     // the game runs on a thread with a large stack: translated functions keep the guest's registers in locals
     pthread_attr_t attr;
     pthread_attr_init(&attr);
