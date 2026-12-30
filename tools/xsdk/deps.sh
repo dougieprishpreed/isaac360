@@ -11,7 +11,10 @@
 # its address was taken for one eDRAM held, and a pass loading it drew over stale pixels), and xsdk-interlaced-output
 # (clover360's patch merged onto xsdk-display-output: 1280x720 scaled onto 1080i and 480i outputs as the kernel scales
 # its own surface there, where both modes kept the kernel's 640x480 and vulkan4xenon's swapchain failed; progressive
-# outputs write the registers they did before). Each checkout is matched against its HEAD with the first k patches
+# outputs write the registers they did before), and xsdk-sd-interlaced-output (balatro360's patch merged onto both:
+# 480i and 576i scaled by the kernel's own set-up, VdInitializeScaler, and letterboxed by the output's window on a 4:3
+# screen, where the display stopped; the window reset on every scaled output; not seen on a 480i screen yet). Each
+# checkout is matched against its HEAD with the first k patches
 # applied, so the rest are applied in order; a checkout with other changes, or a patch that no longer applies (a new
 # upstream head), stops here.
 set -euo pipefail

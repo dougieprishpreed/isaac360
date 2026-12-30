@@ -638,7 +638,8 @@ void* GameMain(void*) {
 #ifdef XSDK_DISPLAY_HAS_INTERLACE_VARIANT
     // interlace.txt beside the XEX: how 1280x720 is scaled onto a 1080i or 480i output, for trying the alternatives
     // on a console (xsdk/display.h, xsdk_display_interlace_variant), one number such as 0x22. Without it the scaling
-    // follows the kernel's own there; progressive outputs never read it. Set before the GL layer opens the display.
+    // follows the kernel's own at 1080i, and the kernel sets it at 480i and 576i (0x100 there: the SDK's two taps
+    // instead); progressive outputs never read it. Set before the GL layer opens the display.
     if (FILE* q = fopen("interlace.txt", "rb")) {
         char text[32] = {0};
         size_t n = fread(text, 1, sizeof(text) - 1, q);
