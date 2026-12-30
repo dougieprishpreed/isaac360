@@ -488,7 +488,7 @@ std::string stack_site(X86* c) {
     int found = 0;
     for (int i = 0; i < 256 && found < depth; ++i) {
         uint32_t v = RD32(c->r[4] + 4 * i);
-        if (v >= 0x00401000 && v < 0x00B18000) {
+        if (v >= 0x00401000 && v < 0x00B43000) {
             sprintf(b, found ? " %08x" : "%08x", v);
             site += b;
             ++found;
@@ -516,14 +516,14 @@ uint32_t traced_alloc(X86* c, uint32_t p, uint32_t size) {
 }
 void s_malloc(X86* c) {
     main_chores(c);
-    // ISAAC360_FAIL_IMAGE_LOAD=N (a test): the Nth pixel buffer the game's image loader asks for (F_a64a50's call at
-    // 0xa64dd3, whose failure it answers with a longjmp to its own setjmp: console boot 35) is refused
+    // ISAAC360_FAIL_IMAGE_LOAD=N (a test): the Nth pixel buffer the game's image loader asks for (F_a8c960's call at
+    // 0xa8cce3, whose failure it answers with a longjmp to its own setjmp: console boot 35) is refused
     static int failLoad = getenv("ISAAC360_FAIL_IMAGE_LOAD") ? atoi(getenv("ISAAC360_FAIL_IMAGE_LOAD")) : 0;
     if (failLoad > 0) {
         uint32_t r[6];
         int n = recomp_guest_returns(c, r, 6);
         for (int i = 0; i < n; ++i)
-            if (r[i] == 0xa64dd8) {
+            if (r[i] == 0xa8cce8) {
                 if (--failLoad == 0) {
                     recomp_log("test: the image loader's allocation of %u bytes refused", ARG(c, 0));
                     RET_CDECL(c, 0);
@@ -543,10 +543,12 @@ void s_free(X86* c) {
     guest_free(ARG(c, 0));
     RET_CDECL(c, 0);
 }
-// The game's allocator on the host (translate.py HOST). Every new and delete goes through F_a648b0 (cl: 0 allocate the
-// 64-bit size on the stack, 1 free the block in edx, 2 add a total; cdecl): it takes size + 4 bytes from malloc, keeps
-// the size in front of the block, and counts the bytes in a 64-bit total ([0xC7DE78] + 0x30, else 0xC7F618).
-// operator new (F_a0f4c0, cdecl size) and the deletes (F_a0f500: p, inside an SEH frame; F_aef15c: p and a size) call
+// The game's allocator on the host (translate.py HOST). Every new and delete goes through F_a8c750 (cl: 0 allocate, 1
+// free, 2 add a total; edx the alignment; on the stack the 64-bit size, then the block; cdecl): it takes size +
+// alignment + 7 bytes from malloc, aligns the block past two words in front of it (malloc's pointer at -8, the bytes
+// taken at -4), and counts the bytes in a 64-bit total ([0xCACF70] + 0x30, else 0xCAE748). guest_malloc's blocks are
+// 16-byte aligned, so the host takes size + 8 for an alignment up to 8: 7 bytes less a block, freed alike by both.
+// operator new (F_a30a30, cdecl size) and the deletes (F_a30a70: p, inside an SEH frame; F_b18109: p and a size) call
 // it. A busy room's frame made ~2,300 such calls on the PC, each one through three or four translated frames, the
 // import's dispatch and the shims (console boot 44's Caves room: ~8% of its samples in malloc and free). Here each is
 // one host call. ISAAC360_HEAP_PROFILE, ISAAC360_HEAP_CHECK and ISAAC360_FAIL_IMAGE_LOAD keep the game's own path.
@@ -558,7 +560,7 @@ bool game_alloc_host() {
                           !(getenv("ISAAC360_GAME_ALLOC") && !atoi(getenv("ISAAC360_GAME_ALLOC")));
     return g_gameAllocHost != 0;
 }
-inline uint32_t game_alloc_total() { uint32_t g = RD32(0xc7de78); return g ? g + 0x30 : 0xc7f618; }
+inline uint32_t game_alloc_total() { uint32_t g = RD32(0xcacf70); return g ? g + 0x30 : 0xcae748; }
 // the 64-bit total plus (or minus) n
 inline void game_alloc_count(uint32_t n, bool add) {
     uint32_t t = game_alloc_total();
@@ -566,21 +568,25 @@ inline void game_alloc_count(uint32_t n, bool add) {
     WR32(t, (uint32_t)v);
     WR32(t + 4, (uint32_t)(v >> 32));
 }
-// a block of size bytes as F_a648b0 makes it (0: none, the game's own path then runs and reports the failure)
-uint32_t game_alloc(X86* c, uint32_t size) {
-    uint32_t total = size + 4;
+// a block of size bytes as F_a8c750 makes it (0: none, the game's own path then runs and reports the failure)
+uint32_t game_alloc(X86* c, uint32_t size, uint32_t align) {
+    if (!align) align = 1;
+    if (align > 16 || (align & (align - 1))) return 0;
+    const uint32_t head = align > 8 ? align : 8, total = size + head;
     if (total < size) return 0;
     big_alloc_log(c, total);
     uint32_t p = guest_malloc(total);
     if (!p) return 0;
     game_alloc_count(total, true);
-    WR32(p, total);
-    return p + 4;
+    const uint32_t q = p + head;
+    WR32(q - 8, p);
+    WR32(q - 4, total);
+    return q;
 }
 void game_free(uint32_t q) {
     if (!q) return;
-    uint32_t p = q - 4;
-    game_alloc_count(RD32(p), false);
+    const uint32_t p = RD32(q - 8);
+    game_alloc_count(RD32(q - 4), false);
     hle_vorbis_freed(p);
     guest_free(p);
 }
@@ -1070,22 +1076,21 @@ void crt_start_files(char* out, size_t size) {
 }
 
 // ---- the game's allocator and uniform lookup on the host (translate.py HOST; the helpers above)
-// F_a648b0: mode cl, the block edx, the size as two words on the stack (plain ret)
+// F_a8c750: mode cl, the alignment edx, the size as two words on the stack, then the block (plain ret)
 extern "C" int hle_game_alloc(X86* c) {
     if (!game_alloc_host()) return 0;
     main_chores(c);
     const uint32_t esp = c->r[4];
     switch (c->r[1] & 0xff) {
     case 0: {
-        uint32_t lo = RD32(esp + 4), hi = RD32(esp + 8);
-        if (hi) lo = 0;                             // a size past 32 bits: the game asks for nothing (as F_a648b0)
-        uint32_t p = game_alloc(c, lo);
+        if (RD32(esp + 8)) return 0;                // a size past 32 bits: the game's code refuses it
+        uint32_t p = game_alloc(c, RD32(esp + 4), c->r[2]);
         if (!p) return 0;
         c->r[0] = p;
         break;
     }
     case 1:
-        game_free(c->r[2]);
+        game_free(RD32(esp + 12));
         c->r[0] = 0;
         break;
     default:
@@ -1094,18 +1099,18 @@ extern "C" int hle_game_alloc(X86* c) {
     c->r[4] = esp + 4;
     return 1;
 }
-// operator new (F_a0f4c0: the size on the stack, plain ret)
+// operator new (F_a30a30: the size on the stack, plain ret)
 extern "C" int hle_game_new(X86* c) {
     if (!game_alloc_host()) return 0;
     main_chores(c);
     const uint32_t esp = c->r[4];
-    uint32_t p = game_alloc(c, RD32(esp + 4));
+    uint32_t p = game_alloc(c, RD32(esp + 4), 8);
     if (!p) return 0;
     c->r[0] = p;
     c->r[4] = esp + 4;
     return 1;
 }
-// operator delete (F_a0f500: the block on the stack; F_aef15c: the block and its size; plain ret)
+// operator delete (F_a30a70: the block on the stack; F_b18109: the block and its size; plain ret)
 extern "C" int hle_game_delete(X86* c) {
     if (!game_alloc_host()) return 0;
     main_chores(c);
@@ -1116,13 +1121,13 @@ extern "C" int hle_game_delete(X86* c) {
     return 1;
 }
 
-// A shader's uniform found by name (F_a15040, this ecx, the name on the stack and a word unused, ret 8): its entries
-// are 24 bytes from this+0x34 to this+0x38, a name pointer first and a word that must be 1; the entry, or 0. The game
+// A shader's uniform found by name (F_a36980, this ecx, the name on the stack and a word unused, ret 8): its entries
+// are 24 bytes from this+0x38 to this+0x3C, a name pointer first and a word that must be 1; the entry, or 0. The game
 // sets each draw's uniforms by name (Colorize, ColorOffset, TextureSize...): ~2,300 lookups a busy room's frame,
 // each comparing names a byte at a time in translated code.
 namespace {
 uint32_t uniform_find(uint32_t self, uint32_t name) {
-    const uint32_t begin = RD32(self + 0x34), end = RD32(self + 0x38);
+    const uint32_t begin = RD32(self + 0x38), end = RD32(self + 0x3c);
     const int32_t n = (int32_t)(end - begin) / 24;
     if (name >= g_mem_size) return 0;
     for (int32_t i = 0; i < n; ++i) {
@@ -1133,7 +1138,7 @@ uint32_t uniform_find(uint32_t self, uint32_t name) {
     return 0;
 }
 
-// a uniform value's bytes by its type (F_a14c00's table at 0xA14F10; 0: a type it reports as unknown)
+// a uniform value's bytes by its type (F_a36460's table at 0xA36750; 0: a type it reports as unknown)
 uint32_t uniform_value_size(uint32_t type) {
     switch (type) {
     case 8: case 12: case 16: return 4;
@@ -1157,11 +1162,11 @@ extern "C" int hle_uniform_find(X86* c) {
     return 1;
 }
 
-// A shader's uniform set (F_a14c00, this ecx, the name, the value's type, a pointer to the value, a word; ret 0x10):
+// A shader's uniform set (F_a36460, this ecx, the name, the value's type, a pointer to the value, a word; ret 0x10):
 // ~550 calls a frame in a plain room, ~1,800 in Dross's largest and ~3,500 in Hush's fight (PC counts, console boot
 // 46's slow rooms), each a translated function with an exception frame around the lookup. Each uniform keeps the
 // values set since the last draw (a vector of copies at the entry's +0xC); a value equal to the last one is dropped,
-// a new one is copied (F_a0f4e0, the game's allocator) and pushed, and the program's index vector (this+0x40) is
+// a new one is copied (F_a30a50, the game's allocator) and pushed, and the program's index vector (this+0x44) is
 // rebuilt with each uniform's last index. Done here when the uniform exists, its type is known and both vectors have
 // room; otherwise the game's code (it creates the uniform, grows the vectors, logs an unknown type).
 namespace {
@@ -1177,7 +1182,7 @@ void uniform_check(X86* c, uint32_t self, uint32_t esp, uint32_t entry, uint32_t
     c->r[4] = esp - 64;
     c->r[1] = self;
     g_uniformInCheck = true;
-    guest_call(c, 0xa14c00, 4, args, true);
+    guest_call(c, 0xa36460, 4, args, true);
     g_uniformInCheck = false;
     ++g_uniformChecked;
     const uint32_t vb = RD32(entry + 0xc), ve = RD32(entry + 0x10), count = (ve - vb) / 4;
@@ -1185,9 +1190,9 @@ void uniform_check(X86* c, uint32_t self, uint32_t esp, uint32_t entry, uint32_t
     if (count != countBefore + (same ? 0 : 1)) wrong = "the value count";
     else if (!same && memcmp(g_mem + RD32(ve - 4), g_mem + value, size)) wrong = "the new value";
     else if (!same) {
-        const uint32_t eb = RD32(self + 0x34), ib = RD32(self + 0x40);
-        const int32_t n = (int32_t)(RD32(self + 0x38) - eb) / 24;
-        if ((int32_t)((RD32(self + 0x44) - ib) / 4) != n) wrong = "the index vector's size";
+        const uint32_t eb = RD32(self + 0x38), ib = RD32(self + 0x44);
+        const int32_t n = (int32_t)(RD32(self + 0x3c) - eb) / 24;
+        if ((int32_t)((RD32(self + 0x48) - ib) / 4) != n) wrong = "the index vector's size";
         for (int32_t i = 0; i < n && !wrong; ++i) {
             const uint32_t e = eb + 24u * (uint32_t)i;
             if (RD32(ib + 4u * (uint32_t)i) != (uint32_t)(((int32_t)(RD32(e + 0x10) - RD32(e + 0xc)) >> 2) - 1))
@@ -1220,11 +1225,11 @@ extern "C" int hle_uniform_set(X86* c) {
         return 1;
     }
     if (!same) {
-        const uint32_t eb = RD32(self + 0x34), ib = RD32(self + 0x40);
-        const int32_t n = (int32_t)(RD32(self + 0x38) - eb) / 24;
-        if (ve == RD32(entry + 0x14) || n < 0 || (RD32(self + 0x48) - ib) / 4 < (uint32_t)n) return 0;
+        const uint32_t eb = RD32(self + 0x38), ib = RD32(self + 0x44);
+        const int32_t n = (int32_t)(RD32(self + 0x3c) - eb) / 24;
+        if (ve == RD32(entry + 0x14) || n < 0 || (RD32(self + 0x4c) - ib) / 4 < (uint32_t)n) return 0;
         main_chores(c);
-        const uint32_t copy = game_alloc(c, size);
+        const uint32_t copy = game_alloc(c, size, 8);
         if (!copy) return 0;
         memcpy(g_mem + copy, g_mem + value, size);
         WR32(ve, copy);
@@ -1233,7 +1238,7 @@ extern "C" int hle_uniform_set(X86* c) {
             const uint32_t e = eb + 24u * (uint32_t)i;
             WR32(ib + 4u * (uint32_t)i, (uint32_t)(((int32_t)(RD32(e + 0x10) - RD32(e + 0xc)) >> 2) - 1));
         }
-        WR32(self + 0x44, ib + 4u * (uint32_t)n);
+        WR32(self + 0x48, ib + 4u * (uint32_t)n);
     }
     c->r[4] = esp + 20;                             // the return address and four words
     return 1;

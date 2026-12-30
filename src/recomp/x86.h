@@ -62,8 +62,8 @@ extern uint32_t g_mem_size;
 /* A translated function's 32-bit eax widened for its packed return (X86_RV, translate.py's PRELUDE). clang 22.1.8's
  * x86-64 code took a value whose low byte had just been replaced (eax = (eax & 0xffffff00) | byte, a bool return)
  * as zero-extended while its 64-bit register still held a callee's packed return in the upper half, and packed it
- * with lea: the returned esp came back OR-ed with an older esp. F_a25200 (creating the save folders) returned esp
- * 64 bytes off whenever bit 6 of the two differed, and the options writer F_924d10 (its frame 64-byte aligned)
+ * with lea: the returned esp came back OR-ed with an older esp. F_a46de0 (creating the save folders) returned esp
+ * 64 bytes off whenever bit 6 of the two differed, and the options writer F_9407c0 (its frame 64-byte aligned)
  * failed its stack check on a fresh profile: a main stack 32 or 48 bytes lower did it, as did the headerless small
  * blocks of 2026-11-29, which moved it. A 32-bit mov is a real zero extension the compiler can't fold away. */
 #if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64))
@@ -79,7 +79,7 @@ static inline __attribute__((always_inline)) uint64_t x86_zext32(uint32_t a) {
 /* The memory helpers take guest memory's base (m). The usual names pass X86_MEMBASE: g_mem, except in generated
  * functions, whose REGS()/REGSF() (translate.py's PRELUDE) copy g_mem into a local mem_ and point X86_MEMBASE at it.
  * A byte store through g_mem may alias g_mem itself, so the console's GCC loaded the pointer again after every store
- * (console code of F_a15040: seven loads of g_mem in its first 40 instructions); a local whose address is never taken
+ * (console code of F_a36980: seven loads of g_mem in its first 40 instructions); a local whose address is never taken
  * stays in a register. */
 #define X86_MEMBASE g_mem
 static inline uint8_t RD8_M(const uint8_t* m, uint32_t a) { return m[a]; }

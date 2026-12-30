@@ -837,7 +837,7 @@ void shims_lock_stats_dump(void (*line)(const char*)) {
 }
 
 // ISAAC360_BENCH: a critical section entered and left on a host mutex, a GuestLock, through the game's imports (as
-// the lock wrapper calls them, its frame pointer set), and the game's add-ref (0x407770: its lock object's lock and
+// the lock wrapper calls them, its frame pointer set), and the game's add-ref (0x40d940: its lock object's lock and
 // unlock, each a virtual call into a wrapper around the section), ~2,000 a frame on the menu. scratch: 128 bytes of
 // guest stack the bench clears after.
 void shims_bench_locks(X86* c, uint32_t scratch) {
@@ -874,7 +874,7 @@ void shims_bench_locks(X86* c, uint32_t scratch) {
     }
     double light = std::chrono::duration<double, std::nano>(Clock::now() - t0).count() / n;
     // the section, then the reference-counted object: its count at +4, its lock object at +8 (the vtable at
-    // 0xb3d508 whose +0Ch locks and +10h unlocks, a ready flag, the section)
+    // 0xbaeee8 whose +0Ch locks and +10h unlocks, a ready flag, the section)
     const uint32_t cs = scratch, ref = scratch + 0x40, lockObj = ref + 8;
     WR16(ref + 4, 1);
     WR32(lockObj, game::kMutexVtable);
@@ -915,8 +915,8 @@ void shims_bench_locks(X86* c, uint32_t scratch) {
                "profiled); the game's add-ref %.1f ns", host, atomic, light, biased, shims[0], shims[1], addRef);
 }
 
-// The engine's lock object (vtable 0xb3d508: a ready flag at +4, its critical section at +8, whose byte at +0x18
-// says it is held): its lock (0x94f870, thiscall, a timeout argument, ret 4) and unlock (0x94f930) as the game's
+// The engine's lock object (vtable 0xbaeee8: a ready flag at +4, its critical section at +8, whose byte at +0x18
+// says it is held): its lock (0xa37110, thiscall, a timeout argument, ret 4) and unlock (0xa372c0) as the game's
 // code does them, for the reference counting that calls them ~2,300 times a frame (translate.py HOST): each was a
 // virtual call into translated code calling the section's import. Anything else (not ready: the game logs it; a
 // timeout; the section already held by this thread, where the game's code waits forever) runs the game's code.
@@ -926,14 +926,23 @@ void shims_bench_locks(X86* c, uint32_t scratch) {
 // which the music decoder, the texture packer and the sound mixer share (console boot 30: menus at 30 fps). Its
 // lock call with the queue empty waits here first, up to 2 ms, until a push (an unlock of that lock leaving the
 // queue non-empty) or its stop flag; the jobs and ticks run as before, a ticking idle worker at 500 a second.
+// v1.9.7.22 has two workers (0xC8C828 and 0xCA8B94), each with a queue and a lock of its own.
 std::mutex g_jobIdleLock;
 std::condition_variable g_jobIdleWake;
-std::atomic<uint32_t> g_jobQueueLock(0);            // the worker's lock object, once it has waited
+const int kJobWorkers = 4;
+std::atomic<uint32_t> g_jobQueueLocks[kJobWorkers];  // each worker's lock object, once it has waited (0: a free place)
 uint64_t g_jobIdleWaits = 0;
 
 static void job_worker_idle(uint32_t lockObj) {
-    if (g_jobQueueLock.exchange(lockObj, std::memory_order_relaxed) != lockObj)
-        recomp_log("job worker: its empty queue waits for work (lock object %08x)", lockObj);
+    for (int i = 0; i < kJobWorkers; ++i) {
+        uint32_t held = g_jobQueueLocks[i].load(std::memory_order_relaxed);
+        if (held == lockObj) break;
+        if (!held && g_jobQueueLocks[i].compare_exchange_strong(held, lockObj, std::memory_order_relaxed)) {
+            recomp_log("job worker: its empty queue waits for work (lock object %08x)", lockObj);
+            break;
+        }
+        if (held == lockObj) break;
+    }
     const uint32_t worker = lockObj - 0x20;
     std::unique_lock<std::mutex> l(g_jobIdleLock);
     ++g_jobIdleWaits;
@@ -947,9 +956,15 @@ uint64_t shims_job_idle_waits() {
 }
 
 static inline void job_worker_pushed(uint32_t lockObj) {
-    if (lockObj == g_jobQueueLock.load(std::memory_order_relaxed) && RD32(lockObj - 0x20 + 0x1c) != 0) {
-        std::lock_guard<std::mutex> l(g_jobIdleLock);
-        g_jobIdleWake.notify_all();
+    for (int i = 0; i < kJobWorkers; ++i) {
+        const uint32_t held = g_jobQueueLocks[i].load(std::memory_order_relaxed);
+        if (!held) return;
+        if (held != lockObj) continue;
+        if (RD32(lockObj - 0x20 + 0x1c) != 0) {
+            std::lock_guard<std::mutex> l(g_jobIdleLock);
+            g_jobIdleWake.notify_all();
+        }
+        return;
     }
 }
 
@@ -985,8 +1000,8 @@ extern "C" int hle_lockobj_unlock(X86* c) {
     return 1;
 }
 
-// The engine's reference counting itself (translate.py HOST): add-ref (0x407770) and release (0x407710), thiscall
-// on an object whose 16-bit count is at +4 and whose lock object (vtable 0xb3d508) is at +8, each a lock, a count
+// The engine's reference counting itself (translate.py HOST): add-ref (0x40d940) and release (0x40d8e0), thiscall
+// on an object whose 16-bit count is at +4 and whose lock object (vtable 0xbaeee8) is at +8, each a lock, a count
 // change and an unlock: 1,000 to 6,700 a frame (more in large rooms), each a translated body making two virtual
 // calls. Done here on the same section as the game's lock object, with its held flag set while the count changes.
 // A release that would reach 0 (the object's teardown follows) and anything the lock object's fast path would not
@@ -1038,9 +1053,9 @@ extern "C" int hle_refcount_release(X86* c) {
     return 1;
 }
 
-// 0x407790 (thiscall on the counted object): under the lock, a count of 0 answers 0; otherwise, after the unlock, a
-// virtual call on the object (its vtable's +8) and 1. 0x959c30 (cdecl, a {pointer, counted object} pair): the
-// count read under the lock; a count of 1 (the pair's release follows) runs the game's code. Together with add-ref
+// 0x40d960 (thiscall on the counted object): under the lock, a count of 0 answers 0; otherwise, after the unlock, a
+// virtual call on the object (its vtable's +8) and 1. 0xa33850 (cdecl, a {pointer, counted object} pair): the
+// count read under the lock; a count of 2 (the pair's release follows) runs the game's code. Together with add-ref
 // and release they were a quarter of the console's frame in a room of many objects (boot 18, room 1.735).
 extern "C" int hle_refcount_use(X86* c) {
     uint32_t self = c->r[1], cs;
@@ -1071,7 +1086,7 @@ extern "C" int hle_refcount_peek(X86* c) {
     if (!slot) return 0;
     uint16_t n = RD16(ctrl + 4);
     refcount_unlock(c, cs, slot);
-    if (n == 1) return 0;
+    if (n == 2) return 0;                           // v1.9.7.22 releases at 2 (v1.9.7.17: at 1)
     c->r[0] = 0;
     c->r[1] = ctrl + 8;
     c->r[4] += 4;

@@ -1,4 +1,4 @@
-// The Windows imports Repentance+ (v1.9.7.17) added to the game's program:
+// The Windows imports Repentance+ (v1.9.7.22) added to the game's program:
 // - kernel32's virtual memory, system and FLS calls for the mimalloc it links (VirtualAlloc over runtime.cpp's
 //   reservations), and a few more file and process calls;
 // - the wide (W) USER32 and GDI32 calls of the newer GLFW it builds on, as shims_user32.cpp answers the A ones: one
@@ -208,7 +208,7 @@ STDRET(k_GetFileTime, 4, 0)
 void k_GetModuleInformation(X86* c) {
     uint32_t mi = ARG(c, 2);
     WR32(mi, kGuestImageBase);
-    WR32(mi + 4, 0x92c000);
+    WR32(mi + 4, 0x95e000);                            // the image's size
     WR32(mi + 8, 0);
     RET_STD(c, 4, 1);
 }
@@ -523,6 +523,7 @@ void s_stricmp(X86* c) {
     }
     RET_CDECL(c, (uint32_t)r);
 }
+void s_towupper(X86* c) { RET_CDECL(c, (uint32_t)towupper((wint_t)(ARG(c, 0) & 0xffff)) & 0xffff); }
 void s_iswspace(X86* c) { RET_CDECL(c, iswspace((wint_t)(ARG(c, 0) & 0xffff)) ? 1 : 0); }
 
 const ShimDef kRplus[] = {
@@ -597,6 +598,7 @@ const ShimDef kRplus[] = {
     {"api-ms-win-crt-convert-l1-1-0.dll!strtol", s_strtol}, {"api-ms-win-crt-convert-l1-1-0.dll!strtoul", s_strtoul},
     {"api-ms-win-crt-math-l1-1-0.dll!fminf", s_fminf}, {"api-ms-win-crt-math-l1-1-0.dll!nextafterf", s_nextafterf},
     {"api-ms-win-crt-string-l1-1-0.dll!_stricmp", s_stricmp}, {"api-ms-win-crt-string-l1-1-0.dll!iswspace", s_iswspace},
+    {"api-ms-win-crt-string-l1-1-0.dll!towupper", s_towupper},
 };
 
 // EOS by name and stdcall argument bytes (the import names carry them: _EOS_Platform_Tick@4)
@@ -615,6 +617,20 @@ void shims_rplus_register() {
     shim_register_dynamic("ntdll.dll", "RtlVerifyVersionInfo", nt_RtlVerifyVersionInfo);
     // every other EOS import: zero (a null handle, no result, a count of 0), its arguments popped
     static const char* const kEosNames[] = {
+        // since v1.9.7.22
+        "_EOS_Auth_DeletePersistentAuth@16", "_EOS_Auth_Logout@16", "_EOS_Connect_Logout@16",
+        "_EOS_EpicAccountId_FromString@4", "_EOS_Friends_RemoveNotifyBlockedUsersUpdate@12",
+        "_EOS_Friends_RemoveNotifyFriendsUpdate@12", "_EOS_Friends_SendInvite@16",
+        "_EOS_IntegratedPlatformOptionsContainer_Add@8", "_EOS_IntegratedPlatformOptionsContainer_Release@4",
+        "_EOS_IntegratedPlatform_AddNotifyUserLoginStatusChanged@16",
+        "_EOS_IntegratedPlatform_CreateIntegratedPlatformOptionsContainer@8",
+        "_EOS_IntegratedPlatform_RemoveNotifyUserLoginStatusChanged@12",
+        "_EOS_Lobby_RemoveNotifyJoinLobbyAccepted@12", "_EOS_Lobby_RemoveNotifyLobbyInviteAccepted@12",
+        "_EOS_Logging_SetCallback@4", "_EOS_Logging_SetLogLevel@8", "_EOS_P2P_AcceptConnection@8",
+        "_EOS_P2P_AddNotifyPeerConnectionRequest@16", "_EOS_P2P_RemoveNotifyPeerConnectionRequest@12",
+        "_EOS_Platform_GetIntegratedPlatformInterface@4", "_EOS_Platform_GetUIInterface@4",
+        "_EOS_ProductUserId_ToString@12", "_EOS_UI_ShowBlockPlayer@16", "_EOS_UI_ShowFriends@16",
+        "_EOS_UI_ShowNativeProfile@16",
         "_EOS_Auth_CopyUserAuthToken@16", "_EOS_Auth_LinkAccount@16", "_EOS_Auth_Login@16", "_EOS_Auth_Token_Release@4",
         "_EOS_Connect_AddNotifyAuthExpiration@16", "_EOS_Connect_CopyProductUserInfo@12", "_EOS_Connect_CreateUser@16",
         "_EOS_Connect_ExternalAccountInfo_Release@4", "_EOS_Connect_GetExternalAccountMapping@8", "_EOS_Connect_Login@16",
@@ -647,7 +663,7 @@ void shims_rplus_register() {
     };
     std::vector<ShimDef> defs;
     static std::vector<std::string> names;
-    names.reserve(128);
+    names.reserve(256);              // their c_str()s are kept
     for (size_t i = 0; i < sizeof(kEos) / sizeof(kEos[0]); ++i) {
         names.push_back(std::string("eossdk-win32-shipping.dll!") + kEos[i].name);
         defs.push_back(ShimDef{names.back().c_str(), kEos[i].fn});
@@ -666,7 +682,7 @@ void shims_rplus_register() {
     shim_register(defs.data(), (int)defs.size());
 }
 
-// The engine's sprite colours (translate.py HOST). KColor's constructor from a packed 0xAARRGGBB word (F_a0f550,
+// The engine's sprite colours (translate.py HOST). KColor's constructor from a packed 0xAARRGGBB word (F_a30b10,
 // this ecx, the word on the stack, ret 4) stores r, g, b and a as v / 255.0f and a zero word after them; translated
 // it ran each byte through a 128-bit register and a double, ~700 ns a call on the console, and the menu makes 6,857 a
 // frame (console boot 33: 15% of its frame). The table holds each byte's quotient as divss rounds it (v / 255 is a
@@ -712,8 +728,8 @@ extern "C" int hle_kcolor_argb(X86* c) {
     return 1;
 }
 
-// The sprite colour set's copy constructor (F_a10fa0, this ecx, the source on the stack, ret 4): it builds its four
-// colours white (four F_a0f550 calls) and its other fields, then copies the source's 0x70 bytes over all of them
+// The sprite colour set's copy constructor (F_a32560, this ecx, the source on the stack, ret 4): it builds its four
+// colours white (four F_a30b10 calls) and its other fields, then copies the source's 0x70 bytes over all of them
 // (rep movsd), 1,557 a frame in the menu: the copy alone. An overlapping source (never seen) runs the game's code.
 extern "C" int hle_sprite_colors_copy(X86* c) {
     if (!g_spriteHooks) return 0;
@@ -728,16 +744,16 @@ extern "C" int hle_sprite_colors_copy(X86* c) {
     return 1;
 }
 
-// The menus' sprites that are nowhere near the screen (translate.py HOST). The menu manager's render (F_98a040) draws
+// The menus' sprites that are nowhere near the screen (translate.py HOST). The menu manager's render (F_9a9490) draws
 // its background and then every one of its ~24 menus each frame, each at the camera's offset plus the menu's place
 // on the menu sheet, whether that page is on screen or pages away: ~230 sprite renders, ~1,800 layer renders and
 // ~930 quads a frame, of which ~80 reach the screen (the batch drops the rest only after they are built). On the
 // console that work was most of the menu's frame (~26-32 ms). While the menu manager renders, a sprite render
-// (F_40a030: this ecx, then the position, two clamp vectors; ret 12) whose position lies more than a margin of
-// screens outside the screen (its width and height: the game's floats at 0xC78DC4 and 0xC78EDC) is skipped: none of
+// (F_40b330: this ecx, then the position, two clamp vectors; ret 12) whose position lies more than a margin of
+// screens outside the screen (its width and height: the game's floats at 0xCA7EBC and 0xCA8110) is skipped: none of
 // its layers could reach the screen. ISAAC360_MENU_CULL=0 draws them all; ISAAC360_MENU_CULL_MARGIN (screens, 0.5)
 // sets the margin; ISAAC360_MENU_CULL_LOG=1 logs each 600 frames' sprite renders and those beyond several margins.
-extern "C" void F_98a040(X86* c);
+extern "C" void F_9a9490(X86* c);
 namespace {
 std::atomic<X86*> g_menuRenderCpu(nullptr);     // the CPU inside the menu manager's render (the main thread)
 int g_menuCull = -1;
@@ -764,7 +780,7 @@ extern "C" int hle_menu_render(X86* c) {
     if (!g_menuCull && !g_menuCullLog) return 0;
     if (g_menuRenderCpu.load(std::memory_order_relaxed) == c) return 0;      // the call below
     g_menuRenderCpu.store(c, std::memory_order_relaxed);
-    F_98a040(c);
+    F_9a9490(c);
     g_menuRenderCpu.store(nullptr, std::memory_order_relaxed);
     if (g_menuCullLog && ++g_menuRenders == 600) {
         recomp_log("menu cull: %.1f sprite renders a frame; beyond 0.25 screens %.1f, 0.5 %.1f, 1 %.1f, 2 %.1f (margin %.2f, %s)",
@@ -784,7 +800,7 @@ extern "C" int hle_menu_sprite_render(X86* c) {
     if (g_menuRenderCpu.load(std::memory_order_relaxed) != c) return 0;
     uint32_t esp = c->r[4], pos = RD32(esp + 4);
     if (!pos) return 0;
-    float x = RDF(pos), y = RDF(pos + 4), w = RDF(0xC78DC4), h = RDF(0xC78EDC);
+    float x = RDF(pos), y = RDF(pos + 4), w = RDF(0xCA7EBC), h = RDF(0xCA8110);
     if (!(x == x && y == y && w > 0.0f && h > 0.0f)) return 0;
     // how far outside the screen, in screens (0 on it)
     float dx = x < 0.0f ? -x / w : x > w ? (x - w) / w : 0.0f;
@@ -799,13 +815,13 @@ extern "C" int hle_menu_sprite_render(X86* c) {
     return 1;
 }
 
-// The menus' text likewise: the font's string draw (F_a1bd80: the font ecx, x and y in xmm2 and xmm3's first lanes,
+// The menus' text likewise: the font's string draw (F_a3d740: the font ecx, x and y in xmm2 and xmm3's first lanes,
 // nine stack words; ret 0x24) while the menu manager renders, its position more than ISAAC360_MENU_CULL_TEXT_MARGIN
 // screens (1: a string is drawn from its box, centred strings reach either side of it) outside the screen. ~1,350
 // characters a frame were set (UTF-8 decode, glyph search, a quad each) for the ~80 quads that reach it.
 extern "C" int hle_menu_text_draw(X86* c) {
     if (g_menuRenderCpu.load(std::memory_order_relaxed) != c) return 0;
-    float x = c->x[2].f[X32(0)], y = c->x[3].f[X32(0)], w = RDF(0xC78DC4), h = RDF(0xC78EDC);
+    float x = c->x[2].f[X32(0)], y = c->x[3].f[X32(0)], w = RDF(0xCA7EBC), h = RDF(0xCA8110);
     if (!(x == x && y == y && w > 0.0f && h > 0.0f)) return 0;
     float dx = x < 0.0f ? -x / w : x > w ? (x - w) / w : 0.0f;
     float dy = y < 0.0f ? -y / h : y > h ? (y - h) / h : 0.0f;
@@ -819,10 +835,10 @@ extern "C" int hle_menu_text_draw(X86* c) {
     return 1;
 }
 
-// The quad transforms of every sprite layer's render (F_409cb0's calls; ~1,400 each a frame in console boot 46's Hush
-// fight, ~700 in Dross's largest room): a quad's four corners (this ecx: x, y pairs) scaled (F_a10950, the origin and
-// the scale on the stack, ret 8; skipped at 1, 1) or rotated (F_a10760, the origin on the stack and the angle in xmm2,
-// ret 4; skipped at 0, by cos and sin as the game's float wrappers F_41d540/F_41d520 compute them: the double's cos,
+// The quad transforms of every sprite layer's render (F_40afb0's calls; ~1,400 each a frame in console boot 46's Hush
+// fight, ~700 in Dross's largest room): a quad's four corners (this ecx: x, y pairs) scaled (F_a31f10, the origin and
+// the scale on the stack, ret 8; skipped at 1, 1) or rotated (F_a31d20, the origin on the stack and the angle in xmm2,
+// ret 4; skipped at 0, by cos and sin as the game's float wrappers F_41ea80/F_41ea60 compute them: the double's cos,
 // rounded) about the origin. The same float operations in the same order give the same bits (no contraction: the
 // console builds with -ffp-contract=off). Both return the quad. ISAAC360_SPRITE_HOOKS=0 runs the game's code.
 namespace {
@@ -831,7 +847,7 @@ namespace {
 const bool g_quadCheck = getenv("ISAAC360_SPRITE_HOOK_CHECK") && atoi(getenv("ISAAC360_SPRITE_HOOK_CHECK")) != 0;
 bool g_quadInCheck = false;
 uint64_t g_quadChecked = 0, g_quadDiffer = 0;
-// a layer hook's check is running the game's F_4098a0/F_409cb0 (hle_layer_*): the quad hooks inside it compute as
+// a layer hook's check is running the game's F_40abb0/F_40afb0 (hle_layer_*): the quad hooks inside it compute as
 // in play, without a check of their own (whose call of the game's code would change the registers compared)
 bool g_layerInCheck = false;
 
@@ -879,7 +895,7 @@ extern "C" int hle_quad_scale(X86* c) {
     }
     if (g_quadCheck && !g_layerInCheck) {
         const uint32_t args[2] = {origin, scale};
-        quad_check(c, "scale", 0xa10950, q, esp, args, 2, out);
+        quad_check(c, "scale", 0xa31f10, q, esp, args, 2, out);
     } else {
         for (int i = 0; i < 8; ++i) WRF(q + 4 * i, out[i]);
     }
@@ -910,7 +926,7 @@ extern "C" int hle_quad_rotate(X86* c) {
     }
     if (g_quadCheck && !g_layerInCheck) {
         const uint32_t args[1] = {origin};
-        quad_check(c, "rotate", 0xa10760, q, esp, args, 1, out);
+        quad_check(c, "rotate", 0xa31d20, q, esp, args, 1, out);
     } else {
         for (int i = 0; i < 8; ++i) WRF(q + 4 * i, out[i]);
     }
@@ -921,10 +937,10 @@ extern "C" int hle_quad_rotate(X86* c) {
 }
 
 
-// The rest of a sprite layer's quad, natively: F_4098a0 (its crop corners: the frame's rectangle less the crop
-// insets over the scale, flips, a shake from the game's xorshift, the layer's offset) and F_409cb0 (its screen quad:
-// pivot, flips, position, the white vertex colours of F_a0f550(-1) through F_a10d00, the layer's and the sprite's
-// scale and rotation as F_a10950/F_a10760). Both run for every layer drawn (~1,700 a frame in the stress test's
+// The rest of a sprite layer's quad, natively: F_40abb0 (its crop corners: the frame's rectangle less the crop
+// insets over the scale, flips, a shake from the game's xorshift, the layer's offset) and F_40afb0 (its screen quad:
+// pivot, flips, position, the white vertex colours of F_a30b10(-1) through F_a322c0, the layer's and the sprite's
+// scale and rotation as F_a31f10/F_a31d20). Both run for every layer drawn (~1,700 a frame in the stress test's
 // Trisagion, ~6% of its console time). The same float operations on the same values in the same order (each SSE
 // instruction's one rounding; flips as sign-bit flips; comparisons ordered, as comiss/seta), the same outputs, and
 // the registers as the game's code leaves them with the quad hooks in place (eax, ecx, edx; xmm0-7, which its
@@ -1021,8 +1037,8 @@ void layer_check(X86* c, const char* what, uint32_t fn, const uint32_t* args, ui
     for (uint32_t i = 0; i < n && !why[0]; ++i)
         if (g_mem[out + i] != want[i])
             snprintf(why, sizeof(why), "output byte %u: the game's %02x, the host's %02x", i, g_mem[out + i], want[i]);
-    if (!why[0] && rng && RD32(0xC33914) != rngWant)
-        snprintf(why, sizeof(why), "the shake's state: the game's %08x, the host's %08x", RD32(0xC33914), rngWant);
+    if (!why[0] && rng && RD32(0xC64C10) != rngWant)
+        snprintf(why, sizeof(why), "the shake's state: the game's %08x, the host's %08x", RD32(0xC64C10), rngWant);
     const uint32_t r3[3] = {regs.eax, regs.ecx, regs.edx};
     for (int i = 0; i < 3 && !why[0]; ++i)
         if (c->r[i] != r3[i]) snprintf(why, sizeof(why), "r%d: the game's %08x, the host's %08x", i, c->r[i], r3[i]);
@@ -1043,13 +1059,13 @@ void layer_check(X86* c, const char* what, uint32_t fn, const uint32_t* args, ui
 
 // one step of the game's xorshift (its shift counts in globals; x86 masks a 32-bit shift's count to 5 bits)
 uint32_t shake_step(uint32_t s) {
-    const uint32_t a = (s >> (RD32(0xC33918) & 31)) ^ s;
-    const uint32_t b = (a << (RD32(0xC3391C) & 31)) ^ a;
-    return (b >> (RD32(0xC33920) & 31)) ^ b;
+    const uint32_t a = (s >> (RD32(0xC64C14) & 31)) ^ s;
+    const uint32_t b = (a << (RD32(0xC64C18) & 31)) ^ a;
+    return (b >> (RD32(0xC64C1C) & 31)) ^ b;
 }
 // a step's value: the unsigned through a double, rounded to a float, times the scale, less the half, times the span
 float shake_value(uint32_t s, float scale, float half, float span) {
-    const double d = (double)(int32_t)s + RDD(0xBACB00 + 8 * (s >> 31));
+    const double d = (double)(int32_t)s + RDD(0xBDA620 + 8 * (s >> 31));
     float f = (float)d;
     f = f * scale;
     f = f - half;
@@ -1057,7 +1073,7 @@ float shake_value(uint32_t s, float scale, float half, float span) {
 }
 }  // namespace
 
-// F_4098a0(out, unused, frame, layer, v1, v2, sprite), ret 1Ch: out's eight corner floats and its byte 0x20
+// F_40abb0(out, unused, frame, layer, v1, v2, sprite), ret 1Ch: out's eight corner floats and its byte 0x20
 extern "C" int hle_layer_geometry(X86* c) {
     if (!g_spriteHooks || !g_layerHooks || g_layerInCheck || g_quadInCheck) return 0;
     const uint32_t esp = c->r[4];
@@ -1066,12 +1082,12 @@ extern "C" int hle_layer_geometry(X86* c) {
     // the game reads some inputs after its first writes: any overlap with the output, the game's code
     if (spans_meet(out, 0x21, frame, 0x20) || spans_meet(out, 0x21, layer + 0x32, 0x66) ||
         spans_meet(out, 0x21, v1, 8) || spans_meet(out, 0x21, v2, 8) || spans_meet(out, 0x21, sprite + 0x9C, 0x78) ||
-        spans_meet(out, 0x21, 0xC33914, 0x10) || spans_meet(out, 0x21, 0xC7977D, 1))
+        spans_meet(out, 0x21, 0xC64C10, 0x10) || spans_meet(out, 0x21, 0xCA87DD, 1))
         return 0;
-    const uint32_t mask = RD32(0xBACB70);
+    const uint32_t mask = RD32(0xBDA690);
     const uint8_t fx = RD8(sprite + 0x100);
     uint8_t fy = RD8(sprite + 0x101);
-    if (RD8(0xC7977D)) fy = fy == 0;
+    if (RD8(0xCA87DD)) fy = fy == 0;
     const float spriteSy = RDF(sprite + 0xA0);                            // xmm5
     const float sx = RDF(frame + 0x18) * RDF(layer + 0x34);               // xmm6
     const float sy = RDF(frame + 0x1C) * RDF(layer + 0x38);               // xmm4
@@ -1115,13 +1131,13 @@ extern "C" int hle_layer_geometry(X86* c) {
     uint32_t s2 = 0, ecx = down ? 1u : 0u;
     float xmm2 = bits_f(mask), xmm4 = syf;
     if (shake) {
-        const uint32_t s0 = RD32(0xC33914);
+        const uint32_t s0 = RD32(0xC64C10);
         if (!s0) return 0;                                               // the game's error path
         const uint32_t s1 = shake_step(s0);
         if (!s1) return 0;
         s2 = shake_step(s1);
         const float w = q[2] - q[0], h = q[5] - q[1];
-        const float scale = RDF(0xBA9FF0), half = RDF(0xBAA2D0);
+        const float scale = RDF(0xBD7A48), half = RDF(0xBD7D30);
         const float dy = shake_value(s1, scale, half, h);
         const float dx = shake_value(s2, scale, half, w);
         q[0] = dx + q[0];
@@ -1136,7 +1152,7 @@ extern "C" int hle_layer_geometry(X86* c) {
         xmm2 = q[7];
         xmm3 = scale;
         xmm4 = half;
-        ecx = RD32(0xC33920);
+        ecx = RD32(0xC64C1C);
     }
     const float ox = RDF(layer + 0x90), oy = RDF(layer + 0x94);
     for (int i = 0; i < 8; i += 2) {
@@ -1160,17 +1176,17 @@ extern "C" int hle_layer_geometry(X86* c) {
     bytes[0x20] = 1;
     if (g_quadCheck) {
         const uint32_t args[7] = {out, RD32(esp + 8), frame, layer, v1, v2, sprite};
-        layer_check(c, "geometry", 0x4098a0, args, out, bytes, 0x21, regs, s2, shake);
+        layer_check(c, "geometry", 0x40abb0, args, out, bytes, 0x21, regs, s2, shake);
     } else {
         memcpy(g_mem + out, bytes, 0x21);
-        if (shake) WR32(0xC33914, s2);
+        if (shake) WR32(0xC64C10, s2);
         layer_regs_set(c, regs);
     }
     c->r[4] = esp + 4 + 0x1C;
     return 1;
 }
 
-// F_409cb0(out, pos, frame, layer, a5, a6, sprite), ret 1Ch: out's quad (eight corner floats, four vertex colours)
+// F_40afb0(out, pos, frame, layer, a5, a6, sprite), ret 1Ch: out's quad (eight corner floats, four vertex colours)
 extern "C" int hle_layer_quad(X86* c) {
     if (!g_spriteHooks || !g_layerHooks || g_layerInCheck || g_quadInCheck) return 0;
     const uint32_t esp = c->r[4];
@@ -1180,11 +1196,11 @@ extern "C" int hle_layer_quad(X86* c) {
         spans_meet(out, 0x70, pos, 8) || spans_meet(out, 0x70, a5, 8) || spans_meet(out, 0x70, a6, 8) ||
         spans_meet(out, 0x70, sprite + 0x94, 0x80))
         return 0;
-    const uint32_t mask = RD32(0xBACB70);
+    const uint32_t mask = RD32(0xBDA690);
     const uint32_t fl = RD32(sprite + 0x110) | RD32(layer + 0x8C);
     const uint8_t fxs = RD8(sprite + 0x100);
     uint8_t fys = RD8(sprite + 0x101);
-    if (RD8(0xC7977D)) fys = fys == 0;
+    if (RD8(0xCA87DD)) fys = fys == 0;
     const float lsx = RDF(layer + 0x34);
     float xmm2 = RDF(sprite + 0xA0), xmm4 = RDF(sprite + 0xA4), xmm3 = RDF(frame + 0x5C);
     float xmm7 = RDF(frame + 0x18), xmm6 = RDF(frame + 0x1C);
@@ -1239,11 +1255,11 @@ extern "C" int hle_layer_quad(X86* c) {
         xmm6 = flip_sign(xmm6, mask);
     }
     const float L2C = xmm7, L30 = xmm6;
-    float gx = RDF(0xC7B640), gy = RDF(0xC7B644);
-    const uint32_t game = RD32(0xC71678);
-    if (game && RD8(0xC33910)) {
-        gx = RDF(game + 0x2650C);
-        gy = RDF(game + 0x26510);
+    float gx = RDF(0xCAA738), gy = RDF(0xCAA73C);
+    const uint32_t game = RD32(0xCA3638);
+    if (game && RD8(0xC64C0C)) {
+        gx = RDF(game + 0x26520);
+        gy = RDF(game + 0x26524);
     }
     gx = gx + RDF(pos);
     gy = gy + RDF(pos + 4);
@@ -1253,8 +1269,8 @@ extern "C" int hle_layer_quad(X86* c) {
     const float o2x = xmm5, o2y = yo;                                    // L24, L28 from here
     xmm5 = xmm5 - L0C;
     const float xmm4b = yo - py;
-    // the vertex colour: F_a0f550(-1), each channel's 255 through a double, over the game's 255.0f
-    const float chan = (float)((double)255 + RDD(0xBACB00)) / RDF(0xBAAAE4);
+    // the vertex colour: F_a30b10(-1), each channel's 255 through a double, over the game's 255.0f
+    const float chan = (float)((double)255 + RDD(0xBDA620)) / RDF(0xBD8550);
     const float y2 = (xmm4b + RDF(frame + 0xC)) - RDF(a6 + 4) / xmm6;
     const float a6x = RDF(a6) / xmm7;
     const float x2 = (xmm5 + RDF(frame + 8)) - a6x;
@@ -1263,7 +1279,7 @@ extern "C" int hle_layer_quad(X86* c) {
     float q[8] = {x1, y1, x2, y1, x1, y2, x2, y2};
     corners_scale(q, o2x, o2y, L2C, L30);
     corners_scale(q, o1x, o1y, L34, L38);
-    const float k = RDF(0xBAA088);
+    const float k = RDF(0xBD7AE4);
     corners_rotate(q, o2x, o2y, L1C * k);
     const float angle2 = L20 * k;
     corners_rotate(q, o1x, o1y, angle2);
@@ -1282,12 +1298,12 @@ extern "C" int hle_layer_quad(X86* c) {
     regs.x[5] = xmm5;
     regs.x[6] = xmm6;
     regs.x[7] = xmm7;
-    // edx: the second scale's scale pointer (F_409cb0's local at its frame + 0x34), as hle_quad_scale leaves it
+    // edx: the second scale's scale pointer (F_40afb0's local at its frame + 0x34), as hle_quad_scale leaves it
     const uint32_t entry = g_quadCheck ? check_entry_esp(esp) : esp;
     regs.edx = (((entry - 4) & ~7u) - 0x50) + 0x34;
     if (g_quadCheck) {
         const uint32_t args[7] = {out, pos, frame, layer, a5, a6, sprite};
-        layer_check(c, "quad", 0x409cb0, args, out, bytes, 0x70, regs, 0, false);
+        layer_check(c, "quad", 0x40afb0, args, out, bytes, 0x70, regs, 0, false);
     } else {
         memcpy(g_mem + out, bytes, 0x70);
         layer_regs_set(c, regs);
@@ -1298,9 +1314,9 @@ extern "C" int hle_layer_quad(X86* c) {
 
 
 // ---- float helpers the gibs and Hush call thousands of times a frame
-// After the Death card or Mama Mega! (twenty deaths at once) a frame calls F_6a8120 ~5,000 times (a sprite's depth
-// key: max(floor(x * 100 + 10030 + 0.5), 10000) as an unsigned) and the CRT's float-to-unsigned F_aefca0 as often; in
-// Hush's fight the float sin and cos wrappers F_41d520 and F_41d540 run ~1,300 times a frame each. Translated, each
+// After the Death card or Mama Mega! (twenty deaths at once) a frame calls F_45c310 ~5,000 times (a sprite's depth
+// key: max(floor(x * 100 + 10030 + 0.5), 10000) as an unsigned) and the CRT's float-to-unsigned F_b18c80 as often; in
+// Hush's fight the float sin and cos wrappers F_41ea60 and F_41ea80 run ~1,300 times a frame each. Translated, each
 // is an x87 or SSE round trip through memory (a load right after its store, which the console's core stalls on) and
 // an import's dispatch (floor, the CRT's SSE2 sin and cos), for a few float operations. Here: the same operations in
 // the same order, and the same host sin, cos and floor the imports run (shims_crt.cpp), so the same bits; the
@@ -1338,8 +1354,8 @@ void math_check(X86* c, const char* what, uint32_t fn, const MathOut& host) {
     c->r[4] = esp + 4;                              // the return address
 }
 
-// F_aefca0's SSE2 path (the CPU level at 0xC7162C below 6, which the emulated CPUID gives): xmm0's float, truncated,
-// as an unsigned; out of range (or NaN), all ones (and ecx the indefinite integer of the NaN at 0xB1A4D0)
+// F_b18c80's SSE2 path (the CPU level at 0xCA35EC below 6, which the emulated CPUID gives): xmm0's float, truncated,
+// as an unsigned; out of range (or NaN), all ones (and ecx the indefinite integer of the NaN at 0xB45540)
 uint32_t ftoui(float f, MathOut& out) {
     uint32_t bits;
     memcpy(&bits, &f, 4);
@@ -1352,17 +1368,17 @@ uint32_t ftoui(float f, MathOut& out) {
     return 0xFFFFFFFFu;
 }
 
-bool cpu_level_ok() { return RD32(0xC7162C) < 6; }
+bool cpu_level_ok() { return RD32(0xCA35EC) < 6; }
 }  // namespace
 
-// F_aefca0 (the CRT's float to unsigned: xmm0's first float; eax; ret)
+// F_b18c80 (the CRT's float to unsigned: xmm0's first float; eax; ret)
 extern "C" int hle_ftoui(X86* c) {
     if (!g_mathHooks || g_mathInCheck || !cpu_level_ok()) return 0;
     MathOut out = MathOut();
     out.eax = ftoui(c->x[0].f[X32(0)], out);
     for (int i = 0; i < 4; ++i) out.xmm0[i] = c->x[0].u[i];
     if (g_mathCheck) {
-        math_check(c, "ftoui", 0xaefca0, out);
+        math_check(c, "ftoui", 0xb18c80, out);
         return 1;
     }
     c->r[0] = out.eax;
@@ -1371,13 +1387,13 @@ extern "C" int hle_ftoui(X86* c) {
     return 1;
 }
 
-// F_6a8120 (a sprite's depth key: xmm0's first float; eax; ret): x * 100 + 10030 + 0.5 in floats, floored as a double
-// and stored as a float (exact: a float's floor is a float), at least 10000 (maxss), then F_aefca0. xmm0 ends as that
+// F_45c310 (a sprite's depth key: xmm0's first float; eax; ret): x * 100 + 10030 + 0.5 in floats, floored as a double
+// and stored as a float (exact: a float's floor is a float), at least 10000 (maxss), then F_b18c80. xmm0 ends as that
 // float with its upper lanes zero (it came back from memory with movss). The image's four constants are read once
 // (each guest read is a byte-reversed load through memory on the console) and the floor is x86.h's, in float
 // registers (libm's is a software call there), bit for bit the same.
 static uint32_t depth_key_value(float x, X86Xmm& v, MathOut& out) {
-    static const float k100 = RDF(0xBAA9D0), k10030 = RDF(0xBAAC38), kHalf = RDF(0xBAA2D0), kLeast = RDF(0xBAAC34);
+    static const float k100 = RDF(0xBD8438), k10030 = RDF(0xBD86A8), kHalf = RDF(0xBD7D30), kLeast = RDF(0xBD86A4);
     x = x * k100;
     x = x + k10030;
     x = x + kHalf;
@@ -1389,13 +1405,23 @@ static uint32_t depth_key_value(float x, X86Xmm& v, MathOut& out) {
     return ftoui(key, out);
 }
 
+// F_425d00, new in v1.9.7.22 (this ecx, an item's number, its configuration; ret 8): every item configuration lookup
+// asks it for the Christmas daily's version of the item, up to 7,500 times a frame of a crowded room. While the event
+// is off (this+0x120, F_425ab0 sets it) it answers the configuration it was given; the game's code sets up an exception
+// frame first. The event's own days run the game's.
+extern "C" int hle_seasonal_item(X86* c) {
+    if (RD8(c->r[1] + 0x120)) return 0;
+    c->r[0] = RD32(c->r[4] + 8);
+    c->r[4] += 12;
+    return 1;
+}
 extern "C" int hle_depth_key(X86* c) {
     if (!g_mathHooks || g_mathInCheck || !cpu_level_ok()) return 0;
     MathOut out = MathOut();
     X86Xmm v;
     out.eax = depth_key_value(c->x[0].f[X32(0)], v, out);
     if (g_mathCheck) {
-        math_check(c, "depth key", 0x6a8120, out);
+        math_check(c, "depth key", 0x45c310, out);
         return 1;
     }
     c->x[0] = v;
@@ -1405,7 +1431,7 @@ extern "C" int hle_depth_key(X86* c) {
     return 1;
 }
 
-// F_41d520 and F_41d540 (sin and cos of xmm0's first float; ret): to a double in xmm0's low half, the CRT's SSE2 sin
+// F_41ea60 and F_41ea80 (sin and cos of xmm0's first float; ret): to a double in xmm0's low half, the CRT's SSE2 sin
 // or cos on it (the host's, as shims_crt.cpp's LIBM1), the result's float into the first lane (its double's high half
 // stays in the second, as cvtsd2ss leaves it)
 static int trig_wrap(X86* c, bool isSin, uint32_t fn) {
@@ -1425,27 +1451,27 @@ static int trig_wrap(X86* c, bool isSin, uint32_t fn) {
     c->r[4] += 4;
     return 1;
 }
-extern "C" int hle_sin_wrap(X86* c) { return trig_wrap(c, true, 0x41d520); }
-extern "C" int hle_cos_wrap(X86* c) { return trig_wrap(c, false, 0x41d540); }
+extern "C" int hle_sin_wrap(X86* c) { return trig_wrap(c, true, 0x41ea60); }
+extern "C" int hle_cos_wrap(X86* c) { return trig_wrap(c, false, 0x41ea80); }
 
 // ---- the render order: an entity's depth, and its insertion
-// F_418500 adds an entity to the room's lists, among them the render list (+0x54, its count +0x5C), kept in depth
+// F_419a30 adds an entity to the room's lists, among them the render list (+0x54, its count +0x5C), kept in depth
 // order: it walks the list to the first entity whose depth is at least the new one's (unsigned), calling the depth
-// (virtual slot 13, +0x34: F_6b1000 in every entity class's table found) of both the list's entity and the new one at
+// (virtual slot 13, +0x34: F_6bcb10 in every entity class's table found) of both the list's entity and the new one at
 // each step. A mass death (Mama Mega!, the Death card) adds hundreds of gibs, blood and effects in a frame: a PC blast
 // frame made ~90,000 such calls, and console boot 68's blast frames ran 199-227 ms, 120-131 of them in the game's own
-// count of entity spawns; tears in crowded rooms go the same way. Here F_6b1000 is the same integer and float
-// operations (its float path F_6a8120's, as hle_depth_key), with the registers its code leaves; F_418500 the same list
-// operations, the walk computing the depth in place for an entity whose slot 13 is F_6b1000 (any other through the
+// count of entity spawns; tears in crowded rooms go the same way. Here F_6bcb10 is the same integer and float
+// operations (its float path F_45c310's, as hle_depth_key), with the registers its code leaves; F_419a30 the same list
+// operations, the walk computing the depth in place for an entity whose slot 13 is F_6bcb10 (any other through the
 // game's code), and the calls it makes (the other list's add, the two counters' virtual methods, the overflow logs,
-// F_41b570) through the game's code. ISAAC360_RENDER_LIST_HOOKS=0 runs the game's code; ISAAC360_RENDER_LIST_CHECK=1
-// runs both: F_6b1000's eax, ecx, edx and xmm0 compared; F_418500's insertion index and the list's new size compared.
+// F_41ca60) through the game's code. ISAAC360_RENDER_LIST_HOOKS=0 runs the game's code; ISAAC360_RENDER_LIST_CHECK=1
+// runs both: F_6bcb10's eax, ecx, edx and xmm0 compared; F_419a30's insertion index and the list's new size compared.
 namespace {
 const bool g_listHooks = !getenv("ISAAC360_RENDER_LIST_HOOKS") || atoi(getenv("ISAAC360_RENDER_LIST_HOOKS")) != 0;
 const bool g_listCheck = getenv("ISAAC360_RENDER_LIST_CHECK") && atoi(getenv("ISAAC360_RENDER_LIST_CHECK")) != 0;
 bool g_listInCheck = false;
 uint64_t g_depthChecked = 0, g_depthDiffer = 0, g_addChecked = 0, g_addDiffer = 0;
-const uint32_t kEntityDepth = 0x6b1000, kListAdd = 0x418500;
+const uint32_t kEntityDepth = 0x6bcb10, kListAdd = 0x419a30;
 
 struct DepthOut {
     uint32_t eax, ecx, edx;
@@ -1453,7 +1479,7 @@ struct DepthOut {
     X86Xmm xmm0;
 };
 
-// F_6b1000's four ways (by the entity's +0x35C: 0, 1, else by the room's type)
+// F_6bcb10's four ways (by the entity's +0x35C: 0, 1, else by the room's type)
 void entity_depth(uint32_t e, DepthOut& o) {
     const uint32_t kind = RD32(e + 0x35C), idx = RD32(e + 0x20) & 0x3FFu, base = RD32(e + 0x354);
     if (kind == 0) {
@@ -1470,7 +1496,7 @@ void entity_depth(uint32_t e, DepthOut& o) {
         o.eax = (int32_t)o.ecx > 0x1388 ? o.ecx : 0x1388u;
         return;
     }
-    if (RD32(RD32(RD32(0xC71678u) + 0x18300u) + 8) == 0x10) {
+    if (RD32(RD32(RD32(0xCA3638u) + 0x18300u) + 8) == 0x10) {
         o.ecx = idx + (base + 0x272Eu);
         o.eax = (int32_t)o.ecx > 0x2710 ? o.ecx : 0x2710u;
         return;
@@ -1489,7 +1515,7 @@ void depth_apply(X86* c, const DepthOut& o) {
     if (o.xmmSet) c->x[0] = o.xmm0;
 }
 
-// an entity's depth from the game's slot 13, in place when it is F_6b1000; the registers as that call leaves them
+// an entity's depth from the game's slot 13, in place when it is F_6bcb10; the registers as that call leaves them
 uint32_t depth_of(X86* c, uint32_t e, DepthOut* last) {
     const uint32_t fn = RD32(RD32(e) + 0x34);
     if (fn == kEntityDepth && !g_listInCheck) {
@@ -1503,7 +1529,7 @@ uint32_t depth_of(X86* c, uint32_t e, DepthOut* last) {
     return guest_call(c, fn, 0, 0, true);
 }
 
-// the walk of F_418500: the first index whose entity's depth is at least the new one's (unsigned), or the count
+// the walk of F_419a30: the first index whose entity's depth is at least the new one's (unsigned), or the count
 uint32_t list_walk(X86* c, uint32_t list, uint32_t e) {
     uint32_t i = 0;
     while (i < RD32(list + 0x5C)) {
@@ -1514,22 +1540,22 @@ uint32_t list_walk(X86* c, uint32_t list, uint32_t e) {
     return i;
 }
 
-// F_a112c0(16, text): the game's log line of an overfull list (it goes on and writes past the end, as here)
+// F_a32880(16, text): the game's log line of an overfull list (it goes on and writes past the end, as here)
 void list_overfull(X86* c, uint32_t text) {
     const uint32_t args[2] = {0x10, text};
-    guest_call(c, 0xa112c0, 2, args, false);
+    guest_call(c, 0xa32880, 2, args, false);
 }
 
 // a plain append to one of the lists (data at +at, its capacity at +at+4, count at +at+8)
 void list_append(X86* c, uint32_t list, uint32_t at, uint32_t e) {
-    if (RD32(list + at + 8) + 1 > RD32(list + at + 4)) list_overfull(c, 0xB1B740);
+    if (RD32(list + at + 8) + 1 > RD32(list + at + 4)) list_overfull(c, 0xB467F0);
     const uint32_t n = RD32(list + at + 8);
     WR32(RD32(list + at) + 4 * n, e);
     WR32(list + at + 8, n + 1);
 }
 }  // namespace
 
-// F_6b1000 (this ecx: an entity; eax; ret)
+// F_6bcb10 (this ecx: an entity; eax; ret)
 extern "C" int hle_entity_depth(X86* c) {
     if (!g_listHooks || g_listInCheck || !cpu_level_ok()) return 0;
     DepthOut o = DepthOut();
@@ -1559,7 +1585,7 @@ extern "C" int hle_entity_depth(X86* c) {
     return 1;
 }
 
-// F_418500 (this ecx: the room's entity lists; the entity; ret 4)
+// F_419a30 (this ecx: the room's entity lists; the entity; ret 4)
 extern "C" int hle_entity_list_add(X86* c) {
     if (!g_listHooks || g_listInCheck || !cpu_level_ok()) return 0;
     const uint32_t list = c->r[1], esp = c->r[4], e = RD32(esp + 4);
@@ -1589,15 +1615,15 @@ extern "C" int hle_entity_list_add(X86* c) {
         return 1;
     }
     if (RD8(e + 0x170)) {
-        c->r[1] = list + 0x40;                          // the entity's other list (F_417670), then the end
-        guest_call(c, 0x417670, 1, &e, true);
+        c->r[1] = list + 0x40;                          // the entity's other list (F_418bf0), then the end
+        guest_call(c, 0x418bf0, 1, &e, true);
     } else {
         const uint32_t type = RD32(e + 0x28);
         if (type == 1 || type == 3 || (type == 8 && RD32(e + 0x30) == 0)) {
             list_append(c, list, 0x34, e);
         } else {
             c->r[1] = list + 0x20;
-            guest_call(c, 0x417630, 1, &e, true);
+            guest_call(c, 0x418bb0, 1, &e, true);
         }
         c->r[1] = e;                                    // two counters' virtual methods
         if (guest_call(c, RD32(RD32(e) + 0x48), 0, 0, true) & 0xff) {
@@ -1619,11 +1645,11 @@ extern "C" int hle_entity_list_add(X86* c) {
         WR32(esp + 4, i);                               // the game keeps the index in its argument's slot
         uint32_t n = RD32(list + 0x5C);
         if (n + 1 > RD32(list + 0x58)) {
-            list_overfull(c, 0xB1B784);
+            list_overfull(c, 0xB46834);
             n = RD32(list + 0x5C);
         }
         if (n < i) {
-            list_overfull(c, 0xB1B7A8);
+            list_overfull(c, 0xB46858);
             n = RD32(list + 0x5C);
         }
         for (; n > i; --n) {
@@ -1638,15 +1664,15 @@ extern "C" int hle_entity_list_add(X86* c) {
     if (!(RD32(e + 0x168) & 8)) list_append(c, list, 0x44, e);
     const uint32_t args[3] = {RD32(e + 0x28), RD32(e + 0x2C), RD32(e + 0x30)};
     c->r[1] = list;
-    guest_call(c, 0x41b570, 3, args, true);
+    guest_call(c, 0x41ca60, 3, args, true);
     c->r[4] = esp + 8;
     return 1;
 }
 
-// ---- the sprite batch's vertices (F_a671b0)
-// Each sprite drawn (~1,950 a frame in Trisagion, ~700 in a crowded Downpour room) goes through F_a671b0 with its
+// ---- the sprite batch's vertices (F_a8f180)
+// Each sprite drawn (~1,950 a frame in Trisagion, ~700 in a crowded Downpour room) goes through F_a8f180 with its
 // layer quads (0x70 bytes: four corners, four colours of five floats) and their texture coordinates (36 bytes: four
-// pairs and a "in texels" flag): it copies both into two vectors it allocates, drops quads off the screen (F_a10ab0,
+// pairs and a "in texels" flag): it copies both into two vectors it allocates, drops quads off the screen (F_a32070,
 // when the display's flag 2 is set) or nearly transparent (alpha sum under 0.001), turns texels into the texture's
 // [0, 1] and scales them, snaps axis-aligned quads to the display's pixels (flag 0x10), premultiplies the colours'
 // alpha (flag 4), then asks the batch for room and writes each corner by the vertex format (position with the origin
@@ -1660,7 +1686,7 @@ const bool g_batchHooks = !getenv("ISAAC360_BATCH_HOOKS") || atoi(getenv("ISAAC3
 const bool g_batchCheck = getenv("ISAAC360_BATCH_CHECK") && atoi(getenv("ISAAC360_BATCH_CHECK")) != 0;
 bool g_batchInCheck = false;
 uint64_t g_batchChecked = 0, g_batchDiffer = 0;
-const uint32_t kBatch = 0xa671b0, kDisplay = 0xC798E0, kTarget = 0xC79948, kFlags = 0xC798E4, kDepth = 0xC798FC;
+const uint32_t kBatch = 0xa8f180, kDisplay = 0xCA8990, kTarget = 0xCA89F8, kFlags = 0xCA8994, kDepth = 0xCA89AC;
 
 inline float fbits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 inline uint32_t bitsf(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
@@ -1668,17 +1694,17 @@ inline float u2f(uint32_t v) { return (float)(double)v; }     // MSVC's cvtdq2pd
 inline float ss_min(float a, float b) { return a < b ? a : b; }   // minss a, b
 inline float ss_max(float a, float b) { return a > b ? a : b; }   // maxss a, b
 
-// the display's width and height as F_a10ab0 and the batch read them: the target's, or the display's own
+// the display's width and height as F_a32070 and the batch read them: the target's, or the display's own
 void display_size(float& w, float& h) {
     const uint32_t target = RD32(kTarget), flags = RD32(kFlags);
     const bool own = target && !(flags & 0x20);
-    w = own ? u2f(RD32(target + 0x10)) : RDF(0xC7997C);
-    h = own ? u2f(RD32(target + 0x14)) : RDF(0xC79980);
+    w = own ? u2f(RD32(target + 0x10)) : RDF(0xCA8A2C);
+    h = own ? u2f(RD32(target + 0x14)) : RDF(0xCA8A30);
 }
 
-// F_a10ab0: a quad's box against the display (its corners as words)
+// F_a32070: a quad's box against the display (its corners as words)
 bool quad_on_screen(const uint32_t* q, float w, float h) {
-    const float zero = RDF(0xBA9FE4);
+    const float zero = RDF(0xBD7A3C);
     float mx = ss_max(fbits(q[0]), zero), mn = ss_min(fbits(q[0]), w);
     for (int k = 1; k < 4; ++k) {
         mx = ss_max(fbits(q[2 * k]), mx);
@@ -1725,7 +1751,7 @@ struct BatchResult {
     std::vector<uint8_t> image, mask;
 };
 
-// F_a671b0's work; check: into result's image, nothing written to the game's memory
+// F_a8f180's work; check: into result's image, nothing written to the game's memory
 uint32_t sprite_batch(X86* c, uint32_t self, uint32_t uvs, uint32_t quads, uint32_t count, bool check,
                       BatchResult* result) {
     const uint32_t flags = RD32(kFlags);
@@ -1739,7 +1765,7 @@ uint32_t sprite_batch(X86* c, uint32_t self, uint32_t uvs, uint32_t quads, uint3
             wpx = guest_call(c, RD32(RD32(kDisplay) + 0x30), 0, 0, true);
             target = RD32(kTarget);
         }
-        const float tw = target && !(RD32(kFlags) & 0x20) ? u2f(RD32(target + 0x10)) : RDF(0xC7997C);
+        const float tw = target && !(RD32(kFlags) & 0x20) ? u2f(RD32(target + 0x10)) : RDF(0xCA8A2C);
         const float sx = u2f(wpx) / tw;
         uint32_t hpx;
         if (target) {
@@ -1749,12 +1775,12 @@ uint32_t sprite_batch(X86* c, uint32_t self, uint32_t uvs, uint32_t quads, uint3
             hpx = guest_call(c, RD32(RD32(kDisplay) + 0x34), 0, 0, true);
             target = RD32(kTarget);
         }
-        const float th = target && !(RD32(kFlags) & 0x20) ? u2f(RD32(target + 0x14)) : RDF(0xC79980);
+        const float th = target && !(RD32(kFlags) & 0x20) ? u2f(RD32(target + 0x14)) : RDF(0xCA8A30);
         scale = ss_min(sx, u2f(hpx) / th);
     }
     float sw, sh;
     if (flags & 2) display_size(sw, sh);
-    const float alphaLeast = RDF(0xBAA020);
+    const float alphaLeast = RDF(0xBD7A78);
     static std::vector<BatchQuad> kept;                 // the main thread's (the game draws there alone)
     kept.clear();
     for (uint32_t k = 0; k < count; ++k) {
@@ -1816,8 +1842,8 @@ uint32_t sprite_batch(X86* c, uint32_t self, uint32_t uvs, uint32_t quads, uint3
     for (uint32_t a = 0; a < RD32(fmt + 0x10); ++a) {
         const uint32_t size = attr_size(RD32(RD32(fmt + 0x0C) + 8 * a + 4));
         if (!size && !check) {
-            const uint32_t args[2] = {0x10, 0xB83384};
-            guest_call(c, 0xa112c0, 2, args, false);
+            const uint32_t args[2] = {0x10, 0xBB01C8};
+            guest_call(c, 0xa32880, 2, args, false);
         }
         stride += size;
     }
@@ -1836,10 +1862,10 @@ uint32_t sprite_batch(X86* c, uint32_t self, uint32_t uvs, uint32_t quads, uint3
     }
     const uint32_t target = RD32(kTarget);
     const uint8_t fl = (uint8_t)RD32(kFlags);
-    const uint32_t origin = (!target && !(fl & 0x40)) ? 0xC7B640u : (!target || (fl & 0x80)) ? 0xC79984u : 0xC7B640u;
+    const uint32_t origin = (!target && !(fl & 0x40)) ? 0xCAA738u : (!target || (fl & 0x80)) ? 0xCA8A34u : 0xCAA738u;
     const float ox = RDF(origin), oy = RDF(origin + 4);
     float depth = RDF(kDepth);
-    const float step = RDF(0xBAA06C);
+    const float step = RDF(0xBD7AC4);
     for (uint32_t j = 0; j < n; ++j) {
         const BatchQuad& b = kept[j];
         uint32_t at = j * 4 * stride;
@@ -1863,8 +1889,8 @@ uint32_t sprite_batch(X86* c, uint32_t self, uint32_t uvs, uint32_t quads, uint3
             }
             const uint32_t size = attr_size(type);
             if (!size && !check) {
-                const uint32_t args[2] = {0x10, 0xB83384};
-                guest_call(c, 0xa112c0, 2, args, false);
+                const uint32_t args[2] = {0x10, 0xBB01C8};
+                guest_call(c, 0xa32880, 2, args, false);
             }
             at += size;
         }
@@ -1876,7 +1902,7 @@ uint32_t sprite_batch(X86* c, uint32_t self, uint32_t uvs, uint32_t quads, uint3
 }
 }  // namespace
 
-// F_a671b0 (this ecx; the texture coordinates, the quads, their count, a word; ret 0x10)
+// F_a8f180 (this ecx; the texture coordinates, the quads, their count, a word; ret 0x10)
 extern "C" int hle_sprite_batch(X86* c) {
     static int busy = 0;                                // a batch inside the allocator's work: the game's code
     if (!g_batchHooks || g_batchInCheck || busy) return 0;

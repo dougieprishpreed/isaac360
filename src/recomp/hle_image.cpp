@@ -1,14 +1,14 @@
 // Decoded images kept across loads, and the large alpha ones (the TeamMeatEx font pages) kept on the drive too
-// (translate.py HOST). Repentance+ loads a PNG through KAGE::Graphics::ImagePng (vtable 0xB9FF84): F_a118d0 finds or
-// makes the image and opens the file's stream (F_a178d0), and the image's decode (slot 14, F_a64a50: this ecx, the
-// stream and a word on the stack, ret 8) reads it with libpng, sets the image's size (F_a12d50(w, h, w): the size at
+// (translate.py HOST). Repentance+ loads a PNG through KAGE::Graphics::ImagePng (vtable 0xBCDBF8): F_a32ea0 finds or
+// makes the image and opens the file's stream (F_a39160), and the image's decode (slot 14, F_a8c960: this ecx, the
+// stream and a word on the stack, ret 8) reads it with libpng, sets the image's size (F_a343c0(w, h, w): the size at
 // +0x10/+0x14, the texture's powers of two at +0x18/+0x1C, their ratios at +0x20/+0x24), its format (+0x28: 8 RGBA,
-// 6 RGB, 0 a palette's indices), takes a buffer from the game's allocator (F_a230b0(2, &size64)), fills it,
-// premultiplies, and hands it to the upload (slot 22, F_a69b30(&buf): glTexImage2D of +0x18 x +0x1C, the buffer freed
-// by F_a23160). v1.7.5's cache hooked that version's load-from-file and was never ported: every image decoded again
+// 6 RGB, 0 a palette's indices), takes a buffer from the game's allocator (F_a44ce0(2, &size64)), fills it,
+// premultiplies, and hands it to the upload (slot 22, F_a91e60(&buf): glTexImage2D of +0x18 x +0x1C, the buffer freed
+// by F_a44d90). v1.7.5's cache hooked that version's load-from-file and was never ported: every image decoded again
 // at every load (a door's 5-14 MB of pixels), and the font pages, 21 MB of PNG and 151 MB of RGBA, at every start-up.
 // A decode's stream is the archive's ArchivedFile; its entry (+0xC) holds the file's two name hashes (+4, +8), size
-// (+0x10) and checksum (+0x14): the key, with the decoder's settings byte (0xC798E4: premultiplied alpha, sRGB).
+// (+0x10) and checksum (+0x14): the key, with the decoder's settings byte (0xCA8994: premultiplied alpha, sRGB).
 //   A miss: the game decodes; at its upload (hle_image_upload) the buffer is named for gl_vk, which packs the pixels
 //     (one byte a texel when they are white with their alpha) and hands the cache its copy (hle_image_store).
 //   A hit: the image's size and format set as the decode sets them, a buffer from the same allocator, the upload
@@ -21,7 +21,7 @@
 // then 64-byte entries sorted by the key (name hashes, size, checksum, decode bits), each with the image's fields and
 // its packed pixels' place.
 // Its images are made from the pack from the first load on, as the drive's copies are. The key's settings byte is
-// only the decoder's bits (4 premultiplied alpha, 8 sRGB: F_a64a50 tests no other), so the PC's decodes (0x37) and the
+// only the decoder's bits (4 premultiplied alpha, 8 sRGB: F_a8c960 tests no other), so the PC's decodes (0x37) and the
 // console's (0x77) share keys and the PC checks the pack (ISAAC360_IMAGE_CHECK=1). ISAAC360_IMAGE_DUMP=folder writes
 // every decoded RGBA image there as <key>.i360 (the pack's reference). ISAAC360_IMAGE_CACHE=MB sets the memory cache (default
 // 16, 0: off, the drive's too); ISAAC360_IMAGE_DISK=0 leaves the drive out; ISAAC360_IMAGE_CHECK=1 decodes every load
@@ -410,7 +410,7 @@ bool same_pixels(const CachedImage& img, uint32_t buf) {
 }
 }  // namespace
 
-// ImagePng's decode (F_a64a50: this ecx, the stream, a word; ret 8): a cached file's image made without the file
+// ImagePng's decode (F_a8c960: this ecx, the stream, a word; ret 8): a cached file's image made without the file
 extern "C" int hle_image_decode(X86* c) {
     // the main thread's chores (guest_lock.h) at each image too: the start-up reads images for seconds between frames
     if (g_mainChores.load(std::memory_order_relaxed) && guest_thread(c)->id == g_lockMainId) guest_lock_serve();
@@ -465,7 +465,7 @@ extern "C" int hle_image_decode(X86* c) {
         ++g_misses;
         return 0;
     }
-    // as the decode: the size, the format, the buffer (F_a230b0(2, &size64)), the upload with the buffer's pointer;
+    // as the decode: the size, the format, the buffer (F_a44ce0(2, &size64)), the upload with the buffer's pointer;
     // slots below the stack for the size and the buffer, the calls below them
     MainStep step("image cache: a cached image made (its size, its buffer, its upload)");
     c->r[4] = esp - 64;
@@ -506,7 +506,7 @@ extern "C" int hle_image_decode(X86* c) {
     return 1;
 }
 
-// the upload (F_a69b30: this ecx, the buffer's pointer's address; ret 4): a missed decode's pixels named for the
+// the upload (F_a91e60: this ecx, the buffer's pointer's address; ret 4): a missed decode's pixels named for the
 // texture, whose packing hands the cache its copy; the game's code always runs
 extern "C" int hle_image_upload(X86* c) {
     if (g_replaying || !budget() || !gl_vk_enabled()) return 0;

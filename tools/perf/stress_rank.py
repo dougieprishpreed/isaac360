@@ -5,7 +5,7 @@
 Each scenario's audit line (game work and GPU work a frame, average and worst, the frames shown a second and those
 over 34 ms), how often a charged weapon's presses fired, and, from a PC run with
 ISAAC360_COUNT_CALLS=mark ISAAC360_COUNT_SLOW_MS=0, its call count window: translated calls a frame on the main
-thread, less the PC's frame limiter (F_aefe20, F_a266a0), and the console estimate from it (~2,000 calls a console
+thread, less the PC's frame limiter (F_b18e00, F_a48320), and the console estimate from it (~2,000 calls a console
 millisecond: console boots' Hush, 57.6k calls a frame, ran 28.6 ms). With --top N, each scenario's N hottest
 functions (the count window's, or with ISAAC360_PROFILE=room its own samples, logged as "audit <name>: its samples")
 and its GPU trace's N costliest programs and targets.
@@ -13,7 +13,7 @@ and its GPU trace's N costliest programs and targets.
 import argparse
 import re
 
-LIMITER = ('F_aefe20', 'F_a266a0')
+LIMITER = ('F_b18e00', 'F_a48320')
 CALLS_PER_CONSOLE_MS = 2000.0
 
 AUDIT = re.compile(r'audit (.+?): (\d+) frames; game work ([\d.]+) ms a frame, worst ([\d.]+) .*?the GPU\'s ([\d.]+), '

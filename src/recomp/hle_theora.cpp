@@ -21,10 +21,10 @@ extern "C" {
 #include "theora/theoradec.h"
 }
 
-extern "C" void F_adffc0(X86* c);                   // th_decode_headerin (translated)
-extern "C" void F_ade980(X86* c);                   // th_decode_alloc
-extern "C" void F_adebd0(X86* c);                   // th_decode_packetin
-extern "C" void F_adf8c0(X86* c);                   // th_decode_ycbcr_out
+extern "C" void F_b08fd0(X86* c);                   // th_decode_headerin (translated)
+extern "C" void F_b07990(X86* c);                   // th_decode_alloc
+extern "C" void F_b07be0(X86* c);                   // th_decode_packetin
+extern "C" void F_b088d0(X86* c);                   // th_decode_ycbcr_out
 
 namespace {
 struct Headers {
@@ -98,7 +98,7 @@ void drop_headers(Headers* h) {
 extern "C" int hle_theora_headerin(X86* c) {
     if (!theora_on() || inside(c)) return 0;
     uint32_t info = ARG(c, 0), op = ARG(c, 3);
-    run_game(c, F_adffc0);
+    run_game(c, F_b08fd0);
     int game = (int)c->r[0];
     if (!info || !op || !RD32(op) || (int32_t)RD32(op + 4) <= 0) return 1;
     ogg_packet p = host_packet(op);
@@ -123,7 +123,7 @@ extern "C" int hle_theora_headerin(X86* c) {
 extern "C" int hle_theora_alloc(X86* c) {
     if (!theora_on() || inside(c)) return 0;
     uint32_t info = ARG(c, 0);
-    run_game(c, F_ade980);
+    run_game(c, F_b07990);
     uint32_t dec = c->r[0];
     if (!dec) return 1;
     std::lock_guard<std::mutex> l(g_lock);
@@ -198,7 +198,7 @@ extern "C" int hle_theora_packetin(X86* c) {
     int game = 0;
     if (theora_check()) {
         uint32_t esp = c->r[4];
-        run_game(c, F_adebd0);
+        run_game(c, F_b07be0);
         game = (int)c->r[0];
         c->r[4] = esp;                              // as at the call: the host's result below returns from it
     }
@@ -236,7 +236,7 @@ extern "C" int hle_theora_ycbcr_out(X86* c) {
         uint32_t esp = c->r[4];
         th_dec_ctx* ctx = it->second.ctx;
         g_lock.unlock();
-        run_game(c, F_adf8c0);
+        run_game(c, F_b088d0);
         g_lock.lock();
         c->r[4] = esp;
         uint64_t bad = 0;
@@ -300,7 +300,7 @@ inline uint8_t clamp255(int32_t v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 
 }
 
 // libyuv's I422ToRGB24Row_C(src_y, src_u, src_v, dst_rgb24, yuvconstants, width), cdecl, as the game's copy computes
-// it (F_accdd0): per pixel y1 = (y * 0x0101 * yg) >> 16 (unsigned), then b, g, r = clamp((bias - uv terms + y1) >> 6)
+// it (F_af5de0): per pixel y1 = (y * 0x0101 * yg) >> 16 (unsigned), then b, g, r = clamp((bias - uv terms + y1) >> 6)
 // with the constants' signed bytes ub (+0), ug (+0x20), vg (+0x21), vr (+0x41) and words bb (+0x60), bg (+0x80),
 // br (+0xA0), yg (+0xC0); bytes B, G, R; a u and v for each two pixels
 extern "C" int hle_yuv_rgb24_row(X86* c) {

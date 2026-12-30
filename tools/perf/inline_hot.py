@@ -14,7 +14,7 @@ import sys
 AUDIT = re.compile(r'audit (.+?): (\d+) frames; game work')
 WINDOW = re.compile(r"calls: a marked window's (\d+) slow frames, totals:")
 FUNC = re.compile(r'calls:\s+([\d.]+) a frame (F_[0-9a-f]+)')
-LIMITER = ('F_aefe20', 'F_a266a0')
+LIMITER = ('F_b18e00', 'F_a48320')
 
 
 def main():

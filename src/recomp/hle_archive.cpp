@@ -1,17 +1,17 @@
 // The game's archive reader on the host (translate.py HOST). The game's files come from resources/packed/*.a
 // (tools/recomp/archives.py's formats): a version 2 entry is a deflate stream cut into blocks of at most 1 KB of
 // output, and some blocks are XORed with an ISAAC keystream seeded from the entry's hash. Each entry the game opens
-// seeds a generator (F_9aee80: 256 words of a 64-bit LCG through PCG32's output step, one translated 64-bit multiply
+// seeds a generator (F_ad2550: 256 words of a 64-bit LCG through PCG32's output step, one translated 64-bit multiply
 // call each, then ISAAC's initialisation and a round); each block is inflated by the game's miniz tinfl into the
-// stream's 1 KB window (F_99b210) or XORed (F_99ce00), and read out by the stream's Read (F_988670), a few bytes a
+// stream's 1 KB window (F_aae980) or XORed (F_ab2f20), and read out by the stream's Read (F_a914c0), a few bytes a
 // call. A door's frame on the PC: ~150 entries opened, ~240 blocks, ~19,000 Reads, ~35,000 multiply calls; the run's
 // and the menu's loads many times that. The same work runs here natively on the game's own objects:
-//   F_9aee80 seed (this ecx, seed; ret 4)     the generator at this: randcnt, randrsl[256], randmem[256], aa, bb, cc
-//   F_9aef40 isaac (this ecx)                 one round
-//   F_99ce00 xor (this ecx, buf, len; ret 8)  this holds the generator: each 4 bytes take the next word, LSB first
-//   F_99b210 tinfl_decompress (r ecx, in edx; in size*, out start, out next, out size*, flags; plain ret)
-//   F_988670 Read (this ecx, dst, size, count; ret 12): from the 1 KB window at +0x81C (position +0xC1C, length
-//            +0xC20, the end flag +0xC28, the stream's position +0x18), the next block by the game's F_988190
+//   F_ad2550 seed (this ecx, seed; ret 4)     the generator at this: randcnt, randrsl[256], randmem[256], aa, bb, cc
+//   F_ad2610 isaac (this ecx)                 one round
+//   F_ab2f20 xor (this ecx, buf, len; ret 8)  this holds the generator: each 4 bytes take the next word, LSB first
+//   F_aae980 tinfl_decompress (r ecx, in edx; in size*, out start, out next, out size*, flags; plain ret)
+//   F_a914c0 Read (this ecx, dst, size, count; ret 12): from the 1 KB window at +0x81C (position +0xC1C, length
+//            +0xC20, the end flag +0xC28, the stream's position +0x18), the next block by the game's F_a90ca0
 // tinfl's state stays on the host, keyed by the game's decompressor: the game's tinfl_init (its m_state, the first
 // word, set to 0) starts a stream again, the host marks the word after each call, and the stream's end (tinfl's DONE)
 // frees the host's state. ISAAC360_ARCHIVE_CHECK=1 runs the game's code as well (its results kept) and logs any
@@ -116,7 +116,7 @@ struct Isaac {
         h[6] ^= h[7] << 8;  h[1] += h[6]; h[7] += h[0];
         h[7] ^= h[0] >> 9;  h[2] += h[7]; h[0] += h[1];
     }
-    // F_9aee80's seeding: PCG32 (XSH-RR output, multiplier 6364136223846793005, increment 127) from a state made of
+    // F_ad2550's seeding: PCG32 (XSH-RR output, multiplier 6364136223846793005, increment 127) from a state made of
     // the seed, then the initialisation (its round included) and the count at 0
     void seed(uint32_t s) {
         uint64_t state = (uint64_t)s << 32 | (uint32_t)((((s ^ (s << 15)) << 8) ^ (s >> 9)) ^ s);
@@ -177,7 +177,7 @@ void drop(uint32_t r) {                                 // with g_streamsLock
 }
 }  // namespace
 
-// F_9aee80: the generator at this seeded; eax this
+// F_ad2550: the generator at this seeded; eax this
 extern "C" int hle_isaac_seed(X86* c) {
     if (checking() && t_inCheck) return 0;     // the game's own code, run by the check
     uint32_t ctx = c->r[1], esp = c->r[4], s = RD32(esp + 4);
@@ -202,7 +202,7 @@ extern "C" int hle_isaac_seed(X86* c) {
     return 1;
 }
 
-// F_9aef40: one round of the generator at this
+// F_ad2610: one round of the generator at this
 extern "C" int hle_isaac_round(X86* c) {
     if (checking() && t_inCheck) return 0;     // the game's own code, run by the check
     uint32_t ctx = c->r[1], esp = c->r[4];
@@ -226,7 +226,7 @@ extern "C" int hle_isaac_round(X86* c) {
     return 1;
 }
 
-// F_99ce00: buf's len bytes XORed with the generator this holds, a word each 4 bytes (a round when its words run out)
+// F_ab2f20: buf's len bytes XORed with the generator this holds, a word each 4 bytes (a round when its words run out)
 extern "C" int hle_isaac_xor(X86* c) {
     if (checking() && t_inCheck) return 0;     // the game's own code, run by the check
     uint32_t self = c->r[1], esp = c->r[4], buf = RD32(esp + 4), len = RD32(esp + 8);
@@ -273,7 +273,7 @@ extern "C" int hle_isaac_xor(X86* c) {
     return 1;
 }
 
-// F_99b210: tinfl_decompress(r ecx, in edx, in size*, out start, out next, out size*, flags), the window 1 KB
+// F_aae980: tinfl_decompress(r ecx, in edx, in size*, out start, out next, out size*, flags), the window 1 KB
 extern "C" int hle_tinfl(X86* c) {
     if (checking() && t_inCheck) return 0;     // the game's own code, run by the check
     uint32_t r = c->r[1], in = c->r[2], esp = c->r[4];
@@ -359,7 +359,7 @@ void hle_archive_streams(uint32_t* now, uint32_t* most) {
     *most = g_streamsMost;
 }
 
-// F_988670: Read(dst, size, count) from the stream's window, a block at a time through the game's F_988190; eax the
+// F_a914c0: Read(dst, size, count) from the stream's window, a block at a time through the game's F_a90ca0; eax the
 // bytes copied
 extern "C" int hle_archive_read(X86* c) {
     uint32_t self = c->r[1], esp = c->r[4];
@@ -399,9 +399,9 @@ extern "C" int hle_archive_read(X86* c) {
 }
 
 // ------------------------------------------------------------------------------------------------ seeks
-// The stream's Seek (F_9885b0: this ecx, offset, whence; ret 8; slot 3 of its vtable at 0xB44954) goes back to the
+// The stream's Seek (F_a91450: this ecx, offset, whence; ret 8; slot 3 of its vtable at 0xB44954) goes back to the
 // entry's start for a target before its position (F_988090) and then, like a target after it, reads every block in
-// between through the next block (F_988190), unscrambled or inflated. The ending video (videos.a, version 0) went
+// between through the next block (F_a90ca0), unscrambled or inflated. The ending video (videos.a, version 0) went
 // through its 5.6 MB seven times in its first frame: 39 MB read, 2.1 s of the console's drive and the unscrambling
 // besides (boot 26: a 5 s frame). A version 0 entry's blocks are the file's next 1 KB XORed with a keystream that
 // steps 256 words a block from (name hash ^ 0xF9524287) | 1, whatever the block's size, so any block's state is

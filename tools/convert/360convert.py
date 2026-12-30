@@ -1,4 +1,4 @@
-"""360convert: prepares your Steam copy of The Binding of Isaac: Rebirth (Repentance+ v1.9.7.17) for the Xbox 360 port.
+"""360convert: prepares your Steam copy of The Binding of Isaac: Rebirth (Repentance+ v1.9.7.22) for the Xbox 360 port.
 
 360convert.cmd runs it in its own folder, which holds (or will hold) the isaac360 folder. It asks for isaac-ng.exe in
 your Steam game folder (a file open dialog), then writes into ./isaac360, making the folder if there is none:
@@ -43,8 +43,8 @@ import console_sfx  # noqa: E402
 import image_pack  # noqa: E402
 import stage_console  # noqa: E402
 
-LUA_BASE = 0x00D40000                               # README.md, "Building" step 1
-MSVCP_BASE = 0x00D80000
+LUA_BASE = 0x00D60000                               # README.md, "Building" step 1
+MSVCP_BASE = 0x00DA0000
 
 
 def choose_game():
@@ -162,6 +162,15 @@ def copy_mods(game, out):
         print('  none in %s' % src)
 
 
+EXE_STAMP = 0x6B2E00D5                              # isaac-ng.exe v1.9.7.22 (src/recomp/game_addrs.h, kExeStamp)
+
+
+def exe_stamp(path):
+    with open(path, 'rb') as f:
+        data = f.read(4096)
+    return struct.unpack_from('<I', data, struct.unpack_from('<I', data, 0x3c)[0] + 8)[0]
+
+
 def image_base(path):
     data = open(path, 'rb').read(4096)
     pe = struct.unpack_from('<I', data, 0x3c)[0]
@@ -186,7 +195,10 @@ def convert(game, out):
                  os.path.join('tools', 'ResourceExtractor', 'filelist.txt')):
         if not os.path.isfile(os.path.join(game, need)):
             raise SystemExit('%s has no %s: choose isaac-ng.exe in the Steam folder of The Binding of Isaac: Rebirth '
-                             'with Repentance+ (v1.9.7.17)' % (game, need))
+                             'with Repentance+ (v1.9.7.22)' % (game, need))
+    if exe_stamp(os.path.join(game, 'isaac-ng.exe')) != EXE_STAMP:
+        raise SystemExit('%s holds another version of the game: this 360convert and its default.xex need Repentance+ '
+                         'v1.9.7.22' % game)
     msvcp = os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'SysWOW64', 'msvcp140.dll')
     if not os.path.isfile(os.path.join(out, 'dlls', 'msvcp140.dll')) and not os.path.isfile(msvcp):
         raise SystemExit('%s is missing: install the Microsoft Visual C++ 2015-2022 Redistributable (x86), or put the '
@@ -210,11 +222,8 @@ def convert(game, out):
         image_pack.build(packed, pack)
     print('Preparing the runtime libraries...')
     prepare_dll(os.path.join(game, 'Lua5.3.3r.dll'), os.path.join(out, 'dlls', 'lua5.3.3r.dll'), LUA_BASE)
-    msvcp_out = os.path.join(out, 'dlls', 'msvcp140.dll')
-    if os.path.isfile(msvcp_out):                   # one already in dlls is used as it is
-        print('  msvcp140.dll: already in dlls, skipped')
-    else:
-        rebase(msvcp, msvcp_out, MSVCP_BASE)
+    # one already in dlls is used, moved to this build's address if an older 360convert put it at another
+    prepare_dll(msvcp, os.path.join(out, 'dlls', 'msvcp140.dll'), MSVCP_BASE)
     os.makedirs(os.path.join(out, 'save'), exist_ok=True)
     args_file = os.path.join(out, 'isaac360_args.txt')
     if not os.path.isfile(args_file):
@@ -238,7 +247,7 @@ def convert(game, out):
 def main():
     argv = [a for a in sys.argv[1:] if a != '--no-pause']
     pause = '--no-pause' not in sys.argv[1:]
-    print('360convert: The Binding of Isaac: Rebirth (Repentance+ v1.9.7.17) for isaac360')
+    print('360convert: The Binding of Isaac: Rebirth (Repentance+ v1.9.7.22) for isaac360')
     print('Your game files stay yours: never share the isaac360 folder.\n')
     code = 0
     try:

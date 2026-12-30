@@ -1,5 +1,5 @@
 // libpng's row unfiltering on the host (translate.py HOST). isaac-ng.exe decodes its textures with libpng, and
-// png_read_filter_row (0x9b2b60) undoes each row's filter a byte at a time, Paeth with its branches and Sub and Up
+// png_read_filter_row (0xadbd90) undoes each row's filter a byte at a time, Paeth with its branches and Sub and Up
 // through SSE: translated, over the 5-14 MB of pixels a room loads, a large part of the console's pause at a door.
 // The filters are the PNG specification's, so the bytes are the same; ISAAC360_PNG_CHECK=1 runs the game's as well
 // and logs any row that differs.
@@ -111,9 +111,9 @@ extern "C" int hle_png_filter_row(X86* c) {
     return 1;
 }
 
-// The game's premultiply of a decoded image (F_a663c0, translate.py HOST; called by the image loaders after libpng):
-// each RGBA pixel's colour bytes through a 256x256 table by its alpha (table[a * 256 + c]: 0xC13640, or 0xC23640 when
-// bit 3 of 0xC798E4 is clear), a pixel of alpha 0 zeroed, one of 255 left as it is. ecx the pixels, edx the width,
+// The game's premultiply of a decoded image (F_a8e3d0, translate.py HOST; called by the image loaders after libpng):
+// each RGBA pixel's colour bytes through a 256x256 table by its alpha (table[a * 256 + c]: 0xC54940, or 0xC44940 when
+// bit 3 of 0xCA8994 is clear), a pixel of alpha 0 zeroed, one of 255 left as it is. ecx the pixels, edx the width,
 // [esp+4] the height (the caller pops it). Translated it was a byte loop over every pixel of every image: 10% of the
 // PC's start-up (152 MB of font pages among 224 MB of images), 4-5% of a console exit's load. ISAAC360_PREMUL_CHECK=1
 // runs the game's own on the image and compares it with the host's on a copy.
@@ -142,7 +142,7 @@ extern "C" int hle_premultiply(X86* c) {
     uint32_t px = c->r[1], w = c->r[2], esp = c->r[4];
     uint32_t n = w * RD32(esp + 4);                     // imul: the 32-bit product
     if (n && (px >= g_mem_size || (uint64_t)n * 4 > g_mem_size - px)) return 0;
-    const uint32_t table = (RD8(0xC798E4) & 8) ? 0xC13640u : 0xC23640u;
+    const uint32_t table = (RD8(0xCA8994) & 8) ? 0xC54940u : 0xC44940u;
     static int check = -1;
     if (check < 0) check = getenv("ISAAC360_PREMUL_CHECK") ? 1 : 0;
     if (check && n) {
@@ -164,7 +164,7 @@ extern "C" int hle_premultiply(X86* c) {
     } else if (n) {
         premultiply(g_mem + px, n, g_mem + table);
     }
-    c->r[0] = n ? px + 1 + 4 * n : 0xC13640u;          // eax as the game's leaves it (its callers reload theirs)
+    c->r[0] = n ? px + 1 + 4 * n : 0xC54940u;          // eax as the game's leaves it (its callers reload theirs)
     c->r[4] = esp + 4;                                  // the return address; the caller pops the height
     return 1;
 }

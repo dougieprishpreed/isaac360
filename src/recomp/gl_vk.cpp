@@ -224,6 +224,9 @@ struct Uniform {
     int offset, bytes;                  // push constants; bytes < 0: a sampler, offset = binding
 };
 
+// the vertex shaders' matrix: Transform, or ProjectionMatrix since v1.9.7.22 in the built-in and some packed programs
+inline bool transform_name(const std::string& n) { return n == "Transform" || n == "ProjectionMatrix"; }
+
 struct Program {
     uint32_t shaders[2];
     int nshaders;
@@ -3014,7 +3017,7 @@ void add_fill(const Program& p, uint32_t lo, int count, bool plain) {
     bool sprite = p.desc && strstr(p.desc->label, "coloroffset") != 0;
     const float* m = 0;
     for (size_t u = 0; u < p.uniforms.size(); ++u)
-        if (p.uniforms[u].bytes == 64 && p.uniforms[u].name == "Transform") m = (const float*)(p.push + p.uniforms[u].offset);
+        if (p.uniforms[u].bytes == 64 && transform_name(p.uniforms[u].name)) m = (const float*)(p.push + p.uniforms[u].offset);
     if (!m || p.attrs.empty() || p.attrs[0].name != "Position") {
         (sprite ? g_fillSprite : g_fillOther) += vw * vh;
         return;
@@ -3321,7 +3324,7 @@ void draw(uint32_t mode, int count, uint32_t indexType, uint32_t indices, int fi
         for (size_t a = 0; a < p.attrs.size(); ++a)
             if (p.attrs[a].name == "Position") posAt = p.attrs[a].offset / 4;
         for (size_t u = 0; u < p.uniforms.size(); ++u)
-            if (p.uniforms[u].name == "Transform" && p.uniforms[u].bytes == 64) xf = p.uniforms[u].offset;
+            if (p.uniforms[u].bytes == 64 && transform_name(p.uniforms[u].name)) xf = p.uniforms[u].offset;
         if (posAt >= 0 && xf >= 0) {
             float m[16];
             memcpy(m, p.push + xf, 64);

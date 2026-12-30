@@ -1,9 +1,9 @@
 // libpng's zlib inflate on the host (translate.py HOST). isaac-ng.exe links zlib 1.1.x for libpng, and its inflate
-// (0x9af810: the stream in ecx, the flush folded in, plain ret) was a fifth of a door's frame on the PC, translated
+// (0xad89e0: the stream in ecx, the flush folded in, plain ret) was a fifth of a door's frame on the PC, translated
 // (ISAAC360_PROFILE=slow: F_9c32e0, F_9c2a50, F_9c23f0, F_9af290). Here miniz's tinfl decodes each stream into a 32 KB
 // window and copies out as miniz's mz_inflate does; deflate's output is fixed by its input, so the bytes are the
 // same. A stream starts again where its totals are both 0 (inflateInit and inflateReset zero them); inflateEnd
-// (0x9af540) lets the host's state go before the game's own end runs. ISAAC360_INFLATE_CHECK=1 runs the game's inflate
+// (0xad8710) lets the host's state go before the game's own end runs. ISAAC360_INFLATE_CHECK=1 runs the game's inflate
 // and feeds the host's the same input beside it, logging output that differs.
 #include "game_addrs.h"
 #include "runtime.h"

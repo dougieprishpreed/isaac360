@@ -204,7 +204,7 @@ m:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
 end)
 '''
 
-LIMITER = {'F_aefe20', 'F_a266a0'}                  # the PC's frame limiter
+LIMITER = {'F_b18e00', 'F_a48320'}                  # the PC's frame limiter
 
 
 def windows(path):

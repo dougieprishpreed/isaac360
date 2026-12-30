@@ -9,7 +9,7 @@
 //   sprite's +0xe4) while it has no colour entries, and a base colour unlike the first seen; either still the same at
 //   a room 30 s later is a colour that stays, logged with the player's 16 colour changes before it (caller, duration,
 //   colour), whatever set it.
-// - AddCostume (0x710f70, a HOST hook in translate.py): each add (the item, the caller) with the player's costume
+// - AddCostume (0x76b2b0, a HOST hook in translate.py): each add (the item, the caller) with the player's costume
 //   records (+0x1168..+0x116c, 0x130 bytes each) and its 16 layer slots (+0x1174, 16 bytes each) as they are before
 //   it, and once more when the game next enters a room (after the add).
 #include "game_addrs.h"

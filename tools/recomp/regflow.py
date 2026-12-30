@@ -29,6 +29,9 @@ the game's code, a measured ~27% of the translated code (the console holds all 9
   calls still save and reload whole registers, any of whose lanes the callee reads or changes.
 The sets are a fixpoint over the call graph from empty ones (they only grow; the saved registers only shrink).
 """
+import heapq
+import pickle
+
 import iced_x86 as ix
 
 R = ix.Register
@@ -454,16 +457,36 @@ class RegFlow:
         return live.get(f.start, 0)
 
     def run(self):
-        callers = {}
+        callers, order = {}, []
         for s, f in self.flows.items():
             for g in f.callees | f.tails:
                 callers.setdefault(g, set()).add(s)
             self.fin[s] = ALLF if f.opaque else self.flag_in(f)
-        work = sorted(self.flows)
-        queued = set(work)
+        # callees before callers (the call graph's depth-first postorder), the lowest waiting first: a group of
+        # functions that call each other settles before anything above it is worked out. (The last address first, as
+        # before v1.9.7.22, had not finished that version's in half an hour; the DLLs' code comes out the same either way.)
+        rank = {}
+        for root in sorted(self.flows):
+            if root in rank:
+                continue
+            rank[root] = None
+            stack = [(root, iter(sorted(self.flows[root].callees | self.flows[root].tails)))]
+            while stack:
+                s, calls = stack[-1]
+                for g in calls:
+                    if g in self.flows and g not in rank:
+                        rank[g] = None
+                        stack.append((g, iter(sorted(self.flows[g].callees | self.flows[g].tails))))
+                        break
+                else:
+                    stack.pop()
+                    rank[s] = len(order)
+                    order.append(s)
+        work = list(range(len(order)))                  # ranks, a heap
+        queued = set(self.flows)
         steps = 0
         while work:
-            s = work.pop()
+            s = order[heapq.heappop(work)]
             queued.discard(s)
             f = self.flows[s]
             steps += 1
@@ -486,7 +509,26 @@ class RegFlow:
                 for c in callers.get(s, ()):
                     if c not in queued:
                         queued.add(c)
-                        work.append(c)
+                        heapq.heappush(work, rank[c])
+        return steps
+
+    RESULT = ('li', 'cl', 'fin', 'sv', 'live_out', 'leaves', 'restores', 'mw')
+
+    def run_cached(self, path, key):
+        """run(), or its result from path when that was made from the same key (the image, its analysis and the
+        translator's code: a new hot_funcs.txt or inline_hot.txt changes none of it). Returns the steps taken."""
+        try:
+            with open(path, 'rb') as f:
+                saved = pickle.load(f)
+            if saved['key'] == key:
+                for name in self.RESULT:
+                    setattr(self, name, saved[name])
+                return saved['steps']
+        except (OSError, EOFError, KeyError, pickle.UnpicklingError):
+            pass
+        steps = self.run()
+        with open(path, 'wb') as f:
+            pickle.dump(dict({name: getattr(self, name) for name in self.RESULT}, key=key, steps=steps), f, 4)
         return steps
 
     # ---------------------------------------------------------------- what translate.py emits

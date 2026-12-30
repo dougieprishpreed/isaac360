@@ -1,5 +1,6 @@
 // Host runtime of the recompiled game (runtime.h, docs/RECOMP_PLAN.md).
 #include "runtime.h"
+#include "game_addrs.h"
 #include "guest_lock.h"
 #include "vfile.h"
 #include <algorithm>
@@ -455,7 +456,7 @@ void guest_backtrace(X86* c) {
     for (uint32_t a = sp; scan_fits(a, 4, end) && shown < 24; a += 4) {
         if (guest_page_given(a)) break;
         uint32_t v = RD32(a);
-        if (v >= kGuestImageBase + 0x1000 && v < kGuestImageBase + 0x718000) {
+        if (v >= kGuestImageBase + 0x1000 && v < kGuestImageBase + 0x743000) {
             recomp_log("  [esp+%04x] %08x", a - sp, v);
             ++shown;
         }
@@ -1544,7 +1545,7 @@ static void sample_register(X86* c, const char* name) {
 bool recomp_is_main_cpu(X86* c) { return g_sampleCpu[0] == c; }
 
 static bool guest_code(uint32_t v) {
-    return (v >= kGuestImageBase + 0x1000 && v < kGuestImageBase + 0x718000) || (v >= 0x00D41000 && v < 0x00E16000);
+    return (v >= kGuestImageBase + 0x1000 && v < kGuestImageBase + 0x743000) || (v >= 0x00D61000 && v < 0x00E36000);
 }
 
 // A return address on a guest stack is a word in game code that is no function's entry: a call returns past its
@@ -2299,7 +2300,7 @@ void x86_cpuid(X86* c) {
         c->r[3] = 0;
         c->r[1] = 0;             // no SSE3/SSSE3/SSE4/AVX/OSXSAVE
         // no MMX either (bit 23): the translator has no MMX registers, and libtheora's accelerated decoder (0xAE31xx)
-        // installs MMX routines (0xAE4530-0xAE53B0, ~1,200 untranslated instructions) when the flag is set; its C ones
+        // installs MMX routines (0xB0D540-0xB0E3C0, ~1,200 untranslated instructions) when the flag is set; its C ones
         // are translated (the videos decode on the host, hle_theora.cpp, so neither should run)
         c->r[2] = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 25) | (1u << 26);
     } else {
@@ -2444,7 +2445,7 @@ void recomp_longjmp(X86* c, uint32_t buf, uint32_t value) {
     if (i < 0) recomp_fatal(c, "longjmp from %08x to a buffer no live setjmp filled (%08x)", from, buf);
     X86Jmp* j = &th->jmps[i];
     // a longjmp from deeper than the setjmp (its esp below the one setjmp recorded), or from the setjmp's own function
-    // with fewer words pushed: still under that function's frame pointer (console boot 35: the image loader F_a64a50
+    // with fewer words pushed: still under that function's frame pointer (console boot 35: the image loader F_a8c960
     // longjmps to its own setjmp when an allocation fails, two arguments pushed against setjmp's five)
     bool live = c->r[4] < j->esp || (c->r[4] < j->ebp && j->ebp - c->r[4] < (1u << 20));
     if (!live) recomp_fatal(c, "longjmp from %08x into a function that returned (setjmp at %08x)", from, j->site);
@@ -2612,13 +2613,22 @@ int recomp_run(const RecompConfig& cfg) {
         recomp_log("cannot load %s/isaac-ng.exe", cfg.gameDir.c_str());
         return 2;
     }
+    // the translated code and game_addrs.h fit one version of the program only: with another's data it would crash
+    // somewhere far from the cause
+    uint32_t stamp = RD32(exe.base + RD32(exe.base + 0x3c) + 8);
+    if (stamp != game::kExeStamp) {
+        recomp_log("%s/isaac-ng.exe is another version of the game (stamp %08x; this build is made from %08x): "
+                   "convert the game folder again with this build's 360convert", cfg.gameDir.c_str(), stamp,
+                   game::kExeStamp);
+        return 2;
+    }
     g_images.push_back(exe);
     g_heapTop = kGuestHeapLow;
     g_heapEnd = g_mem_size;
     call_diagnostics_init();
     shims_after_load();
     // the game's DLLs, rebased by tools/recomp/rebase.py into the free space after isaac-ng.exe's image
-    // (Lua5.3.3r.dll at 0x00D40000, msvcp140.dll at 0x00D80000), so guest memory is 16 MB plus the heap
+    // (Lua5.3.3r.dll at 0x00D60000, msvcp140.dll at 0x00DA0000), so guest memory is 16 MB plus the heap
     const std::string dlls[2] = {cfg.dllDir + "/msvcp140.dll", cfg.dllDir + "/lua5.3.3r.dll"};
     for (int i = 0; i < 2; ++i) {
         Image dll;

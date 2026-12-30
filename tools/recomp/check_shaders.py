@@ -152,7 +152,7 @@ def synthetic(index, attribs, push_layout=()):
         push = [0.0] * (size // 4)
         for name, off, nbytes in layout:
             n = nbytes // 4
-            v = TRANSFORM if name == 'Transform' else SYNTH.get(name, lambda r, n=n: [r.random() for _ in range(n)])(r)
+            v = TRANSFORM if name in ('Transform', 'ProjectionMatrix') else SYNTH.get(name, lambda r, n=n: [r.random() for _ in range(n)])(r)
             push[off // 4:off // 4 + n] = (list(v) + [0.0] * n)[:n]
         verts = []
         per_draw = {name: SYNTH.get(name, lambda r, c=c: [r.random() for _ in range(c)])(r)

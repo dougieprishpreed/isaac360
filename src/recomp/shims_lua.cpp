@@ -133,7 +133,7 @@ void l_close(X86* c) { lua_close(LS(c)); RET_CDECL(c, 0); }
 void l_compare(X86* c) { RET_CDECL(c, (uint32_t)lua_compare(LS(c), (int)ARG(c, 1), (int)ARG(c, 2), (int)ARG(c, 3))); }
 void l_copy(X86* c) { lua_copy(LS(c), (int)ARG(c, 1), (int)ARG(c, 2)); RET_CDECL(c, 0); }
 void l_createtable(X86* c) { lua_createtable(LS(c), (int)ARG(c, 1), (int)ARG(c, 2)); RET_CDECL(c, 0); }
-// The game steps the collector once a frame (LUA_GCSTEP, F_8657c0): at least 50 KB, raised by the heap's average
+// The game steps the collector once a frame (LUA_GCSTEP, F_875ca0): at least 50 KB, raised by the heap's average
 // growth whenever it grew ten frames running, held 600 frames, then down 1% a frame. The audit line gives its cost.
 // A mod that makes garbage every frame (EID: ~120 KB) keeps the heap growing between cycles, so the step climbs until
 // a full cycle of its whole heap runs every ~10 frames (EID's 13 MB: a 2.9 MB step, 0.7 ms a frame on the PC, most

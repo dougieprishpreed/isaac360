@@ -57,7 +57,7 @@ const uint32_t kHeadBytes = 64;                         // the first bytes kept 
 // An archive: "ARCH000", a version byte, u32 table offset, u16 entry count; the table: hash1, hash2, offset, size,
 // checksum per entry (u32 each, little-endian). Version 0 entries are words XORed with a running seed; version 2
 // entries are blocks (u32 header: final << 31 | bytes) of one deflate stream, or, from a non-final block of exactly
-// 1024 bytes on, bytes XORed with a generator seeded by hash2 (the game's reader, F_988190, decides it per block).
+// 1024 bytes on, bytes XORed with a generator seeded by hash2 (the game's reader, F_a90ca0, decides it per block).
 struct ArchiveFile {
     std::string path;
     int version;
@@ -744,7 +744,7 @@ std::shared_ptr<Stream> served(uint32_t f) {           // with g_lock
 }
 
 // A stream the host took at its open and then couldn't decode before serving any of it goes back to the game's
-// decoder, which gets the first frame it was spared (vorbis_pump_first_frame, 0x9a7910). True if f was such a stream.
+// decoder, which gets the first frame it was spared (vorbis_pump_first_frame, 0xace200). True if f was such a stream.
 bool give_back(std::unique_lock<std::mutex>& l, X86* c, uint32_t f, const uint32_t* regs) {
     std::map<uint32_t, std::shared_ptr<Stream> >::iterator it = g_streams.find(f);
     if (it == g_streams.end() || !it->second->failed || it->second->served) return false;

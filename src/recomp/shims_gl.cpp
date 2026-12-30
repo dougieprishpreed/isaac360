@@ -740,11 +740,11 @@ static void log_slow_frame(double game, double present) {
 }
 
 // ---- the run's loading screen kept moving
-// From Continue or a new run the game shows a drawing (F_89af70 loads its two pictures, gfx/ui/loadimages/
-// loadimages-NNN.png and its _2, into the manager at +0x4A364 and +0x4A36C: texture objects that hold their GL names
-// at +0x78) and alternates them every 8 frames by the manager's frame counter (+0x4A230, which a frame draws with as
-// the present finds it; F_89b260: the second picture while the count mod 16 is 8 or more), for at least 3 s (F_6b81f0:
-// 0xBB8 ms by timeGetTime from +0x4A374) and until the run is loaded. The load runs in one frame inside it: 0.15-0.4 s
+// From Continue or a new run the game shows a drawing (F_96ebb0 loads its two pictures, gfx/ui/loadimages/
+// loadimages-NNN.png and its _2, into the manager at +0x4B0E4 and +0x4B0EC: texture objects that hold their GL names
+// at +0x60) and alternates them every 8 frames by the manager's frame counter (+0x4AE94, which a frame draws with as
+// the present finds it; F_96ef00: the second picture while the count mod 16 is 8 or more), for at least 3 s (v1.7.5 F_6b81f0:
+// 0xBB8 ms by timeGetTime from +0x4B0F8) and until the run is loaded. The load runs in one frame inside it: 0.15-0.4 s
 // on the PC, 2.3 s on the console (boot 21), the drawing still all that time. While the pictures are loaded the GL
 // layer keeps each frame's draws (gl_vk_record_frames); once a frame has run 50 ms, the main thread's chores (between
 // its lock operations and in its clock reads: guest_lock.h) draw the last frame again with the picture the counter
@@ -828,9 +828,9 @@ void load_frames_present() {
     Clock::time_point now = Clock::now();
     double ran = std::chrono::duration<double, std::milli>(now - s.presented).count();
     if (s.armed && (s.injected || ran > 100.0)) {
-        // the loading picture's number (F_951f60: loadimages-%03u.png, the game's field +0x17C of [0xC72A20] mod 56
+        // the loading picture's number (F_96ebb0: loadimages-%03u.png, the game's field +0x17C of [0xCA49E8] mod 56
         // plus 1)
-        const uint32_t owner = RD32(0xc72a20u);
+        const uint32_t owner = RD32(0xca49e8u);
         const uint32_t pick = owner && guest_span(owner, 0x180) ? RD32(owner + 0x17c) : 0;
         recomp_log("load frames: frame %u ran %.0f ms, the loading screen presented %u times in it (the main thread's "
                    "chores read the clock %u times, at most %.1f ms apart; %u held while a target's depth was in use); "

@@ -11,7 +11,7 @@ folder), plus the three programs built into isaac-ng.exe, read from its data (BU
 Conversion, per program (vertex + fragment):
 - attributes get locations in declaration order; the layer answers glGetAttribLocation with them;
 - varyings take the vertex shader's declaration order, the fragment shader follows it by name;
-- non-sampler uniforms go to one push-constant block (Transform: a mat4 must be a block member for xost);
+- non-sampler uniforms go to one push-constant block (Transform or ProjectionMatrix: a mat4 must be a block member for xost);
 - samplers are combined image samplers at set 0, bindings in declaration order (fragment, then vertex);
 - gl_FragColor becomes an output, texture2D texture, clip z is remapped to Vulkan's 0..1;
 - the fixed-function alpha test the game keeps on (GREATER 0) ends each fragment shader.
@@ -24,6 +24,7 @@ build/recomp/spv/glvk_N.<stage>.spv for the console's shader bundle (vulkan4xeno
     py -3 tools/recomp/shaders.py
 """
 import glob
+import hashlib
 import os
 import re
 import struct
@@ -290,14 +291,17 @@ void main() { color = vec4(texture(image, v_uv).rgb, 1.0); }
 
 # Rewrites of single shaders xost cannot take as they are, the same maths: (shader, pattern, replacement).
 # water_v2.fs: its "if (current) { ... }" after the long gradient chain sends xost's lowering past its depth limit
-# under control flow; computed always and selected (the skipped terms are finite for a zero direction).
+# under control flow; computed always and selected (the skipped terms are finite for a zero direction). Since
+# v1.9.7.22 a CurrentDir.x under -1000 stands for still water, no gradient at all: the step (a second select is past
+# the depth limit).
 REWRITES = [
     ('resources/shaders/water_v2', re.compile(
         r'if\s*\(\s*(CurrentDir0?)\.x\s*!=\s*0\.0\s*\|\|\s*\1\.y\s*!=\s*0\.0\s*\)\s*\{\s*'
+        r'if\s*\(\s*\1\.x\s*<\s*-1000\.0\s*\)\s*\{\s*gradientSum\s*\*=\s*0\.0\s*;\s*\}\s*else\s*\{\s*'
         r'gradientSum\s*\*=\s*0\.5\s*;\s*'
         r'gradientSum\s*-=\s*(waterGradientLinear\([^;]*\))\s*;\s*'
-        r'gradientSum\s*-=\s*(waterGradientLinear\([^;]*\))\s*;\s*\}'),
-     r'{ vec2 boi_current = gradientSum * 0.5 - \2 - \3; '
+        r'gradientSum\s*-=\s*(waterGradientLinear\([^;]*\))\s*;\s*\}\s*\}'),
+     r'{ vec2 boi_current = (gradientSum * 0.5 - \2 - \3) * step(-1000.0, \1.x); '
      r'gradientSum = mix(gradientSum, boi_current, bvec2(\1.x != 0.0 || \1.y != 0.0)); }'),
     # Each wave term's sine, cosine and power once, not once per component: the same operations in the same order on
     # each value (xost does not share them: 358 lines for the six terms, the floors' water in Downpour and Dross)
@@ -487,8 +491,26 @@ void main(void)
 # constant is +-0 in both lanes, which is the source's own test.
 CALM_VARIANTS = {
     'resources/shaders/water_v2': re.compile(
-        r'if\s*\(\s*(CurrentDir0?)\.x\s*!=\s*0\.0\s*\|\|\s*\1\.y\s*!=\s*0\.0\s*\)\s*\{[^{}]*\}'),
+        r'if\s*\(\s*(CurrentDir0?)\.x\s*!=\s*0\.0\s*\|\|\s*\1\.y\s*!=\s*0\.0\s*\)\s*\{(?:[^{}]|\{[^{}]*\})*\}'),
 }
+
+
+# The fragment sources REPLACE and PLAIN_VARIANTS were written from (sha256, first 16 digits; the same in v1.9.7.17 and
+# v1.9.7.22). They stand in for the game's shader whatever it now says, so a game update that changes one stops here
+# until its replacement has been read against the new source.
+REPLACED_SOURCES = {
+    'resources/shaders/hq4x': 'ef9ae95de5e16309',
+    'resources/shaders/bloom': '95a966d0ddd3f86f',
+    'resources/shaders/coloroffset': '6456fb63f80e6f47',
+}
+
+
+def check_replaced(label, source):
+    want = REPLACED_SOURCES.get(label)
+    got = hashlib.sha256(source).hexdigest()[:16]
+    if want and got != want:
+        raise SystemExit('%s.fs changed in this version of the game (%s, written for %s): check its replacement in '
+                         'shaders.py against it' % (label, got, want))
 
 
 def rewrite(label, stage_src):
@@ -593,11 +615,11 @@ def compile_spv(glsl, stage, tmp, tag):
 
 
 # The programs built into isaac-ng.exe (its plain sprite and copy shaders): their sources are NUL-terminated strings
-# in its data, at these addresses in Repentance+ v1.9.7.17, each pair a vertex and a fragment shader (the labels show in
+# in its data, at these addresses in Repentance+ v1.9.7.22, each pair a vertex and a fragment shader (the labels show in
 # the console's effect and gpu trace lines): v1.7.5's three (a colour-only one, a textured one and a palette one) and
 # one more.
-BUILTIN = [('dump/000+001', 0xb81f10, 0xb820f8), ('dump/002+003', 0xb81fe0, 0xb82320),
-           ('dump/004+005', 0xb81fe0, 0xb82198), ('dump/006+007', 0xb6d360, 0xb6d1f0)]
+BUILTIN = [('dump/000+001', 0xbaf598, 0xbaf4f8), ('dump/002+003', 0xbaf188, 0xbaf070),
+           ('dump/004+005', 0xbaf188, 0xbaf2c8), ('dump/006+007', 0xb99e90, 0xb99d20)]
 
 
 def builtin_sources():
@@ -611,7 +633,7 @@ def builtin_sources():
         end = data.index(b'\0', start)
         s = data[start:end]
         if not re.search(rb'void\s+main', s):
-            raise SystemExit('no shader at %x in game/isaac-ng.exe: not the Repentance+ v1.9.7.17 program?' % va)
+            raise SystemExit('no shader at %x in game/isaac-ng.exe: not the Repentance+ v1.9.7.22 program?' % va)
         return s
 
     return [(label, string_at(vs), string_at(fs)) for label, vs, fs in BUILTIN]
@@ -660,6 +682,7 @@ def main():
     os.makedirs(os.path.join(ROOT, 'build', 'recomp'), exist_ok=True)
     with tempfile.TemporaryDirectory(dir=os.path.join(ROOT, 'build', 'recomp')) as tmp:
         for i, (label, vs, fs) in enumerate(progs):
+            check_replaced(label, fs)
             vglsl, fglsl, meta = program(vs.decode('latin-1'), fs.decode('latin-1'), label)
             tag = 'p%02d' % i
             v = blob(compile_spv(vglsl, 'vert', tmp, tag), 'vert')

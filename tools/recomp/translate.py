@@ -10,6 +10,7 @@ with the address.
 Output: build/recomp/out/fNNN.c, functions.c (the address table), imports.txt, stats.
 """
 import argparse
+import hashlib
 import re
 import json
 import os
@@ -94,17 +95,17 @@ HOST_V175 = {
     0x710f70: 'hle_trace_costume',            # the player's AddCostume (this ecx, item config, a flag; ret 8)
 }
 
-# Repentance+ v1.9.7.17 (game/isaac-ng.exe): the v1.7.5 tables above, as each entry is found in the new program
-# (tools/recomp/port_addresses.py) and checked against the game's own code.
+# Repentance+ v1.9.7.22 (game/isaac-ng.exe): the v1.7.5 tables above, as each entry is found in the new program
+# (tools/recomp/port_addresses.py to v1.9.7.17, tools/recomp/port_version.py since) and checked against the game's own code.
 PATCHES = {
     # the archive mount's checksum loop (F_a17c.., "Failed to load file %x%x from '%s', checksum is invalid"): as
     # PATCHES_V175's 0x950730, the entry's own checksum stands in for the computed one
-    0xa17d00: 'esi=RD32((uint32_t)(RD32((uint32_t)(ebp+0xfffff1c8u))+0x14u));goto L_a17d8b;',
+    0xa395c0: 'esi=RD32((uint32_t)(RD32((uint32_t)(ebp+0xfffff1c8u))+0x14u));goto L_a3964b;',
 }
 # isaac-ng.exe's __security_check_cookie (cmp ecx,[__security_cookie]; jne report; ret) and the cookie: each of its
 # ~4,700 call sites tests the cookie inline and calls it only on a mismatch (a busy room's frame made ~2,400 such
 # calls, each a translated call for a compare)
-COOKIE_CHECK, COOKIE = 0xaef12b, 0xbf93b4
+COOKIE_CHECK, COOKIE = 0xb180fb, 0xc2a3b4
 # The C runtime's floor and ceil (double on the stack, result on the x87 stack), called directly or through their
 # thunks: inline, as their shims compute them (shims_crt.cpp s_floor/s_ceil), with no call. Each import call went
 # through the thunk's translated function, x86_import, the shim and back, its argument and result through memory
@@ -151,67 +152,68 @@ INLINE_MATH = {} if os.environ.get('ISAAC360_INLINE_MATH', '1') == '0' else {
 # HOST_V175's entries at their Repentance+ addresses (game_addrs.h has the runtime's own): each function compared with
 # v1.7.5's (the same code but for register choices and its callees' addresses; the Mutex's ready flag is now bit 0)
 HOST = {
-    0xab2d80: 'hle_png_filter_row',
-    0xa663c0: 'hle_premultiply',              # a decoded image's colour times its alpha (ecx pixels, edx width, [esp+4] height)
-    0xaaf9d0: 'hle_inflate',
-    0xaaf700: 'hle_inflate_end',
-    0xaa7fb0: 'hle_vorbis_get_samples',
-    0xaa1590: 'hle_vorbis_set_file_offset',
-    0xaa50a0: 'hle_vorbis_pump_first_frame',
-    0xaa7340: 'hle_vorbis_deinit',
-    0xa157f0: 'hle_lockobj_lock',             # KAGE::Mutex (vtable 0xb81c0c) lock and unlock
-    0xa159a0: 'hle_lockobj_unlock',
-    0x40c690: 'hle_refcount_add',
-    0x40c630: 'hle_refcount_release',
-    0x40c6b0: 'hle_refcount_use',
-    0xa12240: 'hle_refcount_peek',
-    0xaa93e0: 'hle_isaac_seed',
-    0xaa94a0: 'hle_isaac_round',
-    0xa89d70: 'hle_isaac_xor',
-    0xa85710: 'hle_tinfl',
-    0xa69510: 'hle_archive_read',
-    0x75d1d0: 'hle_trace_costume',
+    0xadbd90: 'hle_png_filter_row',
+    0xa8e3d0: 'hle_premultiply',              # a decoded image's colour times its alpha (ecx pixels, edx width, [esp+4] height)
+    0xad89e0: 'hle_inflate',
+    0xad8710: 'hle_inflate_end',
+    0xad1110: 'hle_vorbis_get_samples',
+    0xaca6f0: 'hle_vorbis_set_file_offset',
+    0xace200: 'hle_vorbis_pump_first_frame',
+    0xad04a0: 'hle_vorbis_deinit',
+    0xa37110: 'hle_lockobj_lock',             # KAGE::Mutex (vtable 0xbaeee8) lock and unlock
+    0xa372c0: 'hle_lockobj_unlock',
+    0x40d940: 'hle_refcount_add',
+    0x40d8e0: 'hle_refcount_release',
+    0x40d960: 'hle_refcount_use',
+    0xa33850: 'hle_refcount_peek',
+    0xad2550: 'hle_isaac_seed',
+    0xad2610: 'hle_isaac_round',
+    0xab2f20: 'hle_isaac_xor',
+    0xaae980: 'hle_tinfl',
+    0xa914c0: 'hle_archive_read',
+    0x76b2b0: 'hle_trace_costume',
     # Repentance+ only (shims_rplus.cpp): the sprite colours a menu frame builds ~6,900 times
-    0xa0f550: 'hle_kcolor_argb',              # KColor from a 0xAARRGGBB word (this ecx, the word; ret 4)
-    0xa10fa0: 'hle_sprite_colors_copy',       # the sprite colour set's copy constructor (this ecx, source; ret 4)
+    0xa30b10: 'hle_kcolor_argb',              # KColor from a 0xAARRGGBB word (this ecx, the word; ret 4)
+    0xa32560: 'hle_sprite_colors_copy',       # the sprite colour set's copy constructor (this ecx, source; ret 4)
     # the menus' sprites far off the screen (shims_rplus.cpp)
-    0x98a040: 'hle_menu_render',              # the menu manager's render (it runs, the cull on around it)
-    0x40a030: 'hle_menu_sprite_render',       # an ANM2 sprite's render (this ecx, position, two clamps; ret 12)
-    0xa1bd80: 'hle_menu_text_draw',           # a font's string draw (font ecx, x xmm2, y xmm3; ret 0x24)
+    0x9a9490: 'hle_menu_render',              # the menu manager's render (it runs, the cull on around it)
+    0x40b330: 'hle_menu_sprite_render',       # an ANM2 sprite's render (this ecx, position, two clamps; ret 12)
+    0xa3d740: 'hle_menu_text_draw',           # a font's string draw (font ecx, x xmm2, y xmm3; ret 0x24)
     # the game's allocator and the shaders' uniform lookup (shims_crt.cpp): ~2,300 calls each a busy room's frame
-    0xa648b0: 'hle_game_alloc',               # allocate (cl 0, the size on the stack) or free (cl 1, the block edx)
-    0xa0f4c0: 'hle_game_new',                 # operator new (the size; cdecl)
-    0xa0f500: 'hle_game_delete',              # operator delete (the block; cdecl)
-    0xaef15c: 'hle_game_delete',              # sized operator delete (the block, its size; cdecl)
-    0xa15040: 'hle_uniform_find',             # a shader's uniform by name (this ecx, the name, a word; ret 8)
-    0xa14c00: 'hle_uniform_set',              # a shader's uniform set (this ecx, name, type, value, a word; ret 0x10)
+    0xa8c750: 'hle_game_alloc',               # allocate (cl 0, alignment edx, size on the stack) or free (cl 1, the block)
+    0xa30a30: 'hle_game_new',                 # operator new (the size; cdecl)
+    0xa30a70: 'hle_game_delete',              # operator delete (the block; cdecl)
+    0xb18109: 'hle_game_delete',              # sized operator delete (the block, its size; cdecl)
+    0xa36980: 'hle_uniform_find',             # a shader's uniform by name (this ecx, the name, a word; ret 8)
+    0xa36460: 'hle_uniform_set',              # a shader's uniform set (this ecx, name, type, value, a word; ret 0x10)
     # a sprite layer quad's corners scaled and rotated about an origin (shims_rplus.cpp): ~1,400 each a frame in Hush
-    0xa10950: 'hle_quad_scale',               # this ecx, the origin, the scale; ret 8
-    0xa10760: 'hle_quad_rotate',              # this ecx, the origin, the angle in xmm2; ret 4
-    0x4098a0: 'hle_layer_geometry',            # a sprite layer's crop corners (shims_rplus.cpp)
-    0x409cb0: 'hle_layer_quad',                # a sprite layer's screen quad (shims_rplus.cpp)
+    0xa31f10: 'hle_quad_scale',               # this ecx, the origin, the scale; ret 8
+    0xa31d20: 'hle_quad_rotate',              # this ecx, the origin, the angle in xmm2; ret 4
+    0x40abb0: 'hle_layer_geometry',            # a sprite layer's crop corners (shims_rplus.cpp)
+    0x40afb0: 'hle_layer_quad',                # a sprite layer's screen quad (shims_rplus.cpp)
     # float helpers the gibs and Hush call thousands of times a frame (shims_rplus.cpp; all xmm0 in, ret)
-    0x41d520: 'hle_sin_wrap',                 # sin of xmm0's float through the CRT's SSE2 sin
-    0x41d540: 'hle_cos_wrap',                 # and cos
-    0x6a8120: 'hle_depth_key',                # a sprite's depth key: max(floor(x * 100 + 10030.5), 10000), unsigned
-    0xaefca0: 'hle_ftoui',                    # the CRT's float to unsigned (eax)
+    0x41ea60: 'hle_sin_wrap',                 # sin of xmm0's float through the CRT's SSE2 sin
+    0x41ea80: 'hle_cos_wrap',                 # and cos
+    0x425d00: 'hle_seasonal_item',            # an item's Christmas version (this ecx, number, configuration; ret 8)
+    0x45c310: 'hle_depth_key',                # a sprite's depth key: max(floor(x * 100 + 10030.5), 10000), unsigned
+    0xb18c80: 'hle_ftoui',                    # the CRT's float to unsigned (eax)
     # the render order (shims_rplus.cpp): an entity's depth (virtual slot 13; this ecx; ret) and its insertion into the
     # room's depth-ordered render list (this ecx, the entity; ret 4), ~90,000 depths in a mass death's frame
-    0x6b1000: 'hle_entity_depth',
-    0x418500: 'hle_entity_list_add',
+    0x6bcb10: 'hle_entity_depth',
+    0x419a30: 'hle_entity_list_add',
     # a sprite's quads to the batch's vertices (shims_rplus.cpp; this ecx, uvs, quads, count, a word; ret 0x10)
-    0xa671b0: 'hle_sprite_batch',
+    0xa8f180: 'hle_sprite_batch',
     # the image cache (hle_image.cpp): KAGE::Graphics::ImagePng's decode and its upload
-    0xa64a50: 'hle_image_decode',             # decode (this ecx, the stream, a word; ret 8)
-    0xa69b30: 'hle_image_upload',             # upload (this ecx, the buffer's pointer's address; ret 4)
+    0xa8c960: 'hle_image_decode',             # decode (this ecx, the stream, a word; ret 8)
+    0xa91e60: 'hle_image_upload',             # upload (this ecx, the buffer's pointer's address; ret 4)
     # the videos on a host Theora decoder (hle_theora.cpp; all cdecl)
-    0xadffc0: 'hle_theora_headerin',          # th_decode_headerin(info, tc, setup, op)
-    0xade980: 'hle_theora_alloc',             # th_decode_alloc(info, setup)
-    0xadeb70: 'hle_theora_free',              # th_decode_free(dec)
-    0xade9f0: 'hle_theora_ctl',               # th_decode_ctl(dec, req, buf, size)
-    0xadebd0: 'hle_theora_packetin',          # th_decode_packetin(dec, op, granpos)
-    0xadf8c0: 'hle_theora_ycbcr_out',         # th_decode_ycbcr_out(dec, ycbcr)
-    0xaccdd0: 'hle_yuv_rgb24_row',            # libyuv's I422ToRGB24Row_C(y, u, v, dst, constants, width)
+    0xb08fd0: 'hle_theora_headerin',          # th_decode_headerin(info, tc, setup, op)
+    0xb07990: 'hle_theora_alloc',             # th_decode_alloc(info, setup)
+    0xb07b80: 'hle_theora_free',              # th_decode_free(dec)
+    0xb07a00: 'hle_theora_ctl',               # th_decode_ctl(dec, req, buf, size)
+    0xb07be0: 'hle_theora_packetin',          # th_decode_packetin(dec, op, granpos)
+    0xb088d0: 'hle_theora_ycbcr_out',         # th_decode_ycbcr_out(dec, ycbcr)
+    0xaf5de0: 'hle_yuv_rgb24_row',            # libyuv's I422ToRGB24Row_C(y, u, v, dst, constants, width)
 }
 
 M = ix.Mnemonic
@@ -2305,7 +2307,11 @@ def main():
                             not TAG and st in HOST))
         if i % 4000 == 0:
             print('flow %d/%d' % (i, len(starts)), file=sys.stderr)
-    steps = rf.run()
+    key = hashlib.sha256()
+    for path in (EXE, PROG, __file__, regflow.__file__):
+        key.update(open(path, 'rb').read())
+    key.update(repr((TAG, REGCHECK, FAST, sorted(TRACE))).encode())
+    steps = rf.run_cached(os.path.join(os.path.dirname(PROG), 'regflow.pickle'), key.hexdigest())
     tr.rf = rf
     tr.compute_xmm_reach()
     if FAST and not TAG:
