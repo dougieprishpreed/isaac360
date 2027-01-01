@@ -13,6 +13,8 @@ __pycache__/
 *.pyc
 /tools/.venv/
 /steam-screenshots/
+# the packed converter and console build for a release
+/360convert.zip
 # console logs copied off the USB drive, and what early PC runs wrote at the root
 /work/
 /savedatapath.txt
